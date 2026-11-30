@@ -14,6 +14,11 @@ on:
   schedule:
     - cron: "17 * * * *"
     - cron: "47 3 * * *"   # once a day the scoreboard is rebuilt even with nothing to do, so its date shows the clock is alive
+  # Reliable external clock tick (e.g. Cloudflare Worker Cron every 10 minutes), because GitHub Actions drops most
+  # hourly schedule triggers. Requires authenticated write access on this repository; review and publish STILL gate
+  # strictly on needs.find.outputs.work == 'true', so an empty tick never exposes model keys or writes anything.
+  repository_dispatch:
+    types: [clock_tick]
   workflow_dispatch:
     inputs:
       mode:

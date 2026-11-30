@@ -22,7 +22,12 @@ def steps(job):
 
 
 def test_nothing_an_outsider_does_can_start_a_run():
-    assert set(TRIGGERS) <= {"workflow_dispatch", "schedule"}
+    assert set(TRIGGERS) <= {"workflow_dispatch", "schedule", "repository_dispatch"}
+    if "repository_dispatch" in TRIGGERS:
+        assert TRIGGERS["repository_dispatch"] == {"types": ["clock_tick"]}
+        # An authenticated clock tick must NEVER bypass the keyless `find` work gate.
+        assert "repository_dispatch" not in JOBS["review"]["if"]
+        assert "repository_dispatch" not in JOBS["publish"]["if"]
     for never in ("issues", "issue_comment", "pull_request", "pull_request_target", "push", "workflow_run"):
         assert never not in TRIGGERS
 
