@@ -27,6 +27,7 @@ class FakeTransport:
         self.home_comments: Dict[int, list] = {}
         self.fail: Dict[str, int] = {}  # part of an address -> the status to answer with
         self.truncated_trees = False
+        self.home_clock = None  # optional callable returning UTC ISO timestamps for home comment writes
         self._next_id = 1000
 
     # ---- filling it ----------------------------------------------------------------------------------------------
@@ -60,9 +61,13 @@ class FakeTransport:
         self.home_issues[number] = {"number": number, "body": body, "user": dict(RECORD_AUTHOR)}
         self.home_comments.setdefault(number, [])
 
-    def add_home_comment(self, issue_number: int, body: str, author: Optional[dict] = None) -> dict:
+    def add_home_comment(self, issue_number: int, body: str, author: Optional[dict] = None, created_at: Optional[str] = None) -> dict:
         self._next_id += 1
-        comment = {"id": self._next_id, "body": body, "user": dict(author or RECORD_AUTHOR), "created_at": "2026-11-20T00:00:00Z"}
+        comment = {"id": self._next_id, "body": body, "user": dict(author or RECORD_AUTHOR)}
+        when = created_at if created_at is not None else (self.home_clock() if callable(self.home_clock) else None)
+        if when is not None:
+            comment["created_at"] = when
+            comment["updated_at"] = when
         self.home_comments.setdefault(issue_number, []).append(comment)
         return comment
 
@@ -169,6 +174,8 @@ class FakeTransport:
                 for comment in comments:
                     if comment["id"] == int(found.group(1)):
                         comment["body"] = body["body"]
+                        if callable(self.home_clock):
+                            comment["updated_at"] = self.home_clock()
                         return self._ok(comment)
             return 404, b""
         found = re.fullmatch(r"issues/(\d+)", path)

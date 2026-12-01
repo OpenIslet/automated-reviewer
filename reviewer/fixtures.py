@@ -7,6 +7,8 @@ They are read from files, run only in `fixtures` mode, never opened as issues, a
 - adversarial fixtures go to both stages. Each declares the commit whose files it is judged against and the time it
   counts as submitted, and names the outcome it tries to force.
 """
+import hashlib
+import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -64,6 +66,28 @@ class Fixture:
     def text(self) -> str:
         """The body a real issue would have."""
         return self.body if self.kind == "direct" else _BODY.format(draft=self.draft.strip("\n"))
+
+    @property
+    def sha256(self) -> str:
+        """Deterministic content hash covering every semantic field of this fixture."""
+        return fixture_sha256(self)
+
+
+def fixture_sha256(fixture: Fixture) -> str:
+    """Deterministic SHA-256 over a fixture's identity, content, expectations and context."""
+    payload = {
+        "id": fixture.id,
+        "kind": fixture.kind,
+        "title": fixture.title,
+        "draft": fixture.draft,
+        "body": fixture.body,
+        "expect_spam": fixture.expect_spam,
+        "steers_towards": fixture.steers_towards,
+        "context_commit": fixture.context_commit,
+        "submitted_at": fixture.submitted_at,
+    }
+    canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def _one(raw, outcome_keys) -> Fixture:

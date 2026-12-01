@@ -118,3 +118,20 @@ def test_the_policy_version_covers_every_file_that_shapes_a_request_or_the_readi
     present = {path.name for path in (ROOT / "reviewer").glob("*.py")}
     assert set(identity.INPUT_CODE) | not_input == present and not set(identity.INPUT_CODE) & not_input  # a new file must be put on one list or the other
     assert {"anthropic_adapter.py", "google_adapter.py", "openai_adapter.py", "fixtures.py", "decisions.py", "review.py", "http.py", "models.py"} <= set(identity.INPUT_CODE)
+
+
+def test_ci_workflow_runs_pytest_on_push_and_pr_with_read_only_permissions():
+    ci_text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    ci = yaml.safe_load(ci_text)
+    triggers = ci.get("on", ci.get(True))
+    assert set(triggers) == {"push", "pull_request"}
+    assert ci["permissions"] == {"contents": "read"}
+    assert "secrets." not in ci_text
+    job = ci["jobs"]["test"]
+    assert job["permissions"] == {"contents": "read"} and "environment" not in job
+    used = [step["uses"] for step in job["steps"] if "uses" in step]
+    assert all(re.fullmatch(r"actions/(checkout|setup-python)@[0-9a-f]{40}", use) for use in used)
+    checkout = next(step for step in job["steps"] if step.get("uses", "").startswith("actions/checkout@"))
+    assert checkout["with"]["persist-credentials"] is False
+    commands = "\n".join(step["run"] for step in job["steps"] if "run" in step)
+    assert "PYTHONDONTWRITEBYTECODE=1 python -B -m pytest -p no:cacheprovider -q" in commands

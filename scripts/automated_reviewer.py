@@ -124,7 +124,7 @@ def publish_results(args, env, out=print) -> int:
         out("The results file could not be read.")
         return 1
     home = Home(HttpTransport(env.get("GITHUB_TOKEN")), settings.home_repo, settings.source_repo)
-    summary = publish(saved, settings, home, now_utc(), pause=lambda: time.sleep(1.5))
+    summary = publish(saved, settings, home, now_utc, pause=lambda: time.sleep(1.5))
     out(f"Posted: {summary.posted}. Edited: {summary.edited}. Refused: {summary.refused}. Not written, because GitHub would not take them: {summary.failed}.")
     return 1 if summary.failed else 0
 

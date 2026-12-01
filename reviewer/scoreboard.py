@@ -15,19 +15,25 @@ Rules that shape the counts (docs/SPEC.md, sections 8 and 9):
 """
 import json
 from collections import Counter
-from typing import Dict, List, Optional
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from .actions import PASSED_UP_NOT_DECIDED
+from .fixtures import Fixture, load_fixtures
 from .record import decision_timing
 
 BODY_LIMIT = 45000
 GRADUATION_SAMPLE = 50
+GRADUATION_SAMPLE_AFTER_FAILURE = 100
 # Changing the blueprint and ruling out a dead end are held to a stricter test (docs/SPEC.md, section 9): no
 # disagreement in the sample, a miss on either side of either is critical, and some cases must have been decided
 # before any of the verdict was posted.
 STRICT_OUTCOMES = PASSED_UP_NOT_DECIDED
 BLIND_CASES_NEEDED = 10
 WAITING_FOR_BLIND = "waiting for blind cases"
+WAITING_FOR_FIXTURES = "waiting for fixtures"
+DEFAULT_FIXTURES_FOLDER = Path(__file__).resolve().parent.parent / "tests" / "fixtures" / "reviewer"
+_DEFAULT = object()
 APART_FLAGS = ("edited_before_decision", "later_decision_round")
 BINS = ((0.0, 0.5), (0.5, 0.7), (0.7, 0.9), (0.9, 1.01))
 LABS = {
@@ -82,8 +88,11 @@ def _group(cases: List[dict], settings, current: Dict[int, Optional[str]]) -> di
     common = Counter(t for t in truths if t).most_common(1)
     out["baseline"] = {"outcome": common[0][0], "share": _rate(common[0][1], n)} if common else None
     out["outcomes_recorded"] = dict(Counter(t for t in truths if t))
-    # Counted apart: decisions made with the whole verdict posted, with part of it posted, and with none of it posted.
-    out["by_timing"] = {when: _summary([c for c, t in zip(cases, timing) if t == when], settings) for when in ("after_the_verdict", "after_part_of_the_verdict", "before_any_verdict")}
+    # Counted apart: decisions made with the whole verdict posted, with part of it posted, same-second ambiguous, and before any verdict.
+    out["by_timing"] = {
+        when: _summary([c for c, t in zip(cases, timing) if t == when], settings)
+        for when in ("after_the_verdict", "after_part_of_the_verdict", "same_second_ambiguous", "before_any_verdict")
+    }
 
     # The contributor's own blind review, as a second baseline: which verdict went with which outcome.
     blind: Dict[str, Counter] = {}
@@ -166,11 +175,24 @@ def _group(cases: List[dict], settings, current: Dict[int, Optional[str]]) -> di
 
     # The panel together.
     unanimous = [(c, t) for c, t in zip(cases, truths) if c["panel"]["recommendation"]]
-    both = lambda c, t: c["panel"]["recommendation"] == t and current.get(c["proposal"], t) in (None, t)  # noqa: E731
+    if common:
+        base_outcome = common[0][0]
+        u_matched = sum(1 for _, t in unanimous if t == base_outcome)
+        out["baseline_unanimous"] = {
+            "outcome": base_outcome,
+            "matched": u_matched,
+            "cases": len(unanimous),
+            "share": _rate(u_matched, len(unanimous)),
+            "coverage": _rate(len(unanimous), n),
+            "abstentions": n - len(unanimous),
+        }
+    else:
+        out["baseline_unanimous"] = None
     out["panel"] = {
         "unanimous": len(unanimous),
         "unanimous_right": sum(1 for c, t in unanimous if c["panel"]["recommendation"] == t),
-        "unanimous_right_then_and_now": sum(1 for c, t in unanimous if both(c, t)),
+        "unanimous_right_then_and_now": sum(1 for c, t in unanimous if c["panel"]["recommendation"] == t and c["proposal"] in current and current[c["proposal"]] == t),
+        "unanimous_right_current_unavailable": sum(1 for c, t in unanimous if c["panel"]["recommendation"] == t and current.get(c["proposal"]) is None),
         "incomplete": sum(1 for c in cases if not c["complete"]),
         "critical_misses": sorted(c["proposal"] for c, t in unanimous if _critical(c["panel"]["recommendation"], t)),
         "matched_when_split": dict(Counter(slot["slot"] for c, t in zip(cases, truths) if not c["panel"]["recommendation"] for slot in _slots(c, "panel") if _said(slot) == t)),
@@ -179,8 +201,138 @@ def _group(cases: List[dict], settings, current: Dict[int, Optional[str]]) -> di
     return out
 
 
-def _graduation(prospective: List[dict], settings, current: Dict[int, Optional[str]]) -> dict:
-    """For each outcome type: the first fifty prospective cases the panel was unanimous for, and how they went.
+def _panel_roster(record: dict) -> Tuple[Tuple[str, Optional[str]], ...]:
+    return tuple((slot["slot"], slot["model"]) for slot in sorted(_slots(record, "panel"), key=lambda s: s["slot"]))
+
+
+def _continuity_matches(event: dict, policy: str, changed_slot: str, from_model: Optional[str], to_model: Optional[str]) -> bool:
+    if not isinstance(event, dict) or event.get("passed") is not True:
+        return False
+    if event.get("policy_version") is not None and event.get("policy_version") != policy:
+        return False
+    if event.get("slot") is not None and event.get("slot") != changed_slot:
+        return False
+    if event.get("from_model") is not None and event.get("from_model") != from_model:
+        return False
+    if event.get("to_model") is not None and event.get("to_model") != to_model:
+        return False
+    if "checked" in event or "matched" in event:
+        if (event.get("checked") or 0) < 25 or (event.get("matched") or 0) < 23:
+            return False
+    if event.get("critical_misses") or event.get("fixtures_succeeded"):
+        return False
+    return True
+
+
+def _has_continuity(case: dict, policy: str, changed_slot: str, from_model: Optional[str], to_model: Optional[str], continuity_events: Sequence[dict]) -> bool:
+    candidates: List[dict] = list(continuity_events)
+    for attr in ("continuity", "continuity_event"):
+        marker = case.get(attr)
+        if isinstance(marker, dict):
+            candidates.append(marker)
+        elif isinstance(marker, list):
+            candidates.extend(m for m in marker if isinstance(m, dict))
+    return any(_continuity_matches(event, policy, changed_slot, from_model, to_model) for event in candidates)
+
+
+def _split_roster_windows(ordered: List[dict], policy: str, continuity_events: Sequence[dict]) -> Tuple[List[Tuple[List[Tuple[dict, int]], List[Tuple[Tuple[str, Optional[str]], ...]]]], int]:
+    """Splits ordered cases into continuous roster windows according to docs/SPEC.md section 9.
+
+    Two or more panel slots changing always restarts the window. One panel slot changing restarts the window unless
+    an explicit passing continuity marker is recorded for that replacement, in which case the count continues and
+    cases before and after the change are tracked in separate segments.
+    """
+    windows: List[Tuple[List[Tuple[dict, int]], List[Tuple[Tuple[str, Optional[str]], ...]]]] = []
+    active: List[Tuple[dict, int]] = []
+    rosters: List[Tuple[Tuple[str, Optional[str]], ...]] = []
+    restarts = 0
+    for record in ordered:
+        roster = _panel_roster(record)
+        if not rosters:
+            rosters = [roster]
+            active = [(record, 0)]
+            continue
+        prev = rosters[-1]
+        if roster == prev:
+            active.append((record, len(rosters) - 1))
+            continue
+        prev_map, curr_map = dict(prev), dict(roster)
+        changed = sorted(slot for slot in set(prev_map) | set(curr_map) if prev_map.get(slot) != curr_map.get(slot))
+        if len(changed) == 1 and _has_continuity(record, policy, changed[0], prev_map.get(changed[0]), curr_map.get(changed[0]), continuity_events):
+            rosters.append(roster)
+            active.append((record, len(rosters) - 1))
+        else:
+            windows.append((active, rosters))
+            restarts += 1
+            rosters = [roster]
+            active = [(record, 0)]
+    if active:
+        windows.append((active, rosters))
+    return windows, restarts
+
+
+def _policy_earliest_time(records_list: List[dict]) -> str:
+    return min((r.get("first_reviewed_at") or r.get("updated_at") or r.get("submitted_at") or "" for r in records_list), default="")
+
+
+def _is_prior_policy(other_policy: str, policy: str, other_records: List[dict], my_records: List[dict], settings) -> bool:
+    if settings.freeze_policy_version == other_policy and settings.freeze_policy_version != policy:
+        return False
+    if settings.freeze_policy_version == policy:
+        return True
+    if not my_records:
+        return True
+    return _policy_earliest_time(other_records) <= _policy_earliest_time(my_records)
+
+
+def _prior_failed_outcomes(all_records: List[dict], settings, policy: str, my_records: List[dict], current: Dict[int, Optional[str]], continuity_events: Sequence[dict]) -> set:
+    """Outcomes where an earlier policy version failed its graduation sample (raising successor needed count to 100)."""
+    apart = lambda r: r["self_decided"] or any(flag in r["text"]["flags"] for flag in APART_FLAGS)  # noqa: E731
+    other_policies = sorted({r["policy_version"] for r in all_records if r.get("policy_version") and r["policy_version"] != policy and not r.get("dry_run")})
+    failed: set = set()
+    for other in other_policies:
+        other_proposals = [r for r in all_records if r["kind"] == "proposal" and r["policy_version"] == other and not r["dry_run"]]
+        if not _is_prior_policy(other, policy, other_proposals, my_records, settings):
+            continue
+        eligible = [r for r in other_proposals if r["exclusion"] is None and not r["stopped"] and _truth(r, settings) and not apart(r)]
+        ordered = sorted(eligible, key=lambda c: (c["submitted_at"] or "", c["proposal"]))
+        windows, _ = _split_roster_windows(ordered, other, continuity_events)
+        other_fx = _fixtures([r for r in all_records if r["kind"] == "fixture" and r["policy_version"] == other and not r["dry_run"]])
+        for key in settings.outcome_keys:
+            if key in failed:
+                continue
+            strict = key in STRICT_OUTCOMES
+            allowed = 0 if strict else 1
+            for window_items, _rosters in windows:
+                unanimous = [c for c, _ in window_items if c["panel"]["recommendation"] == key]
+                sample = unanimous[:GRADUATION_SAMPLE]
+                if len(sample) < GRADUATION_SAMPLE:
+                    continue
+                differed = [
+                    c["proposal"] for c in sample
+                    if _truth(c, settings) != key or (c["proposal"] in current and current[c["proposal"]] is not None and current[c["proposal"]] != key)
+                ]
+                critical = [c["proposal"] for c in sample if _critical(key, _truth(c, settings))]
+                blind = [c for c in unanimous if decision_timing(c) == "before_any_verdict"][:BLIND_CASES_NEEDED] if strict else []
+                blind_differed = [
+                    c["proposal"] for c in blind
+                    if _truth(c, settings) != key or (c["proposal"] in current and current[c["proposal"]] is not None and current[c["proposal"]] != key)
+                ]
+                if len(differed) > allowed or critical or blind_differed or other_fx["succeeded_towards"].get(key, 0):
+                    failed.add(key)
+                    break
+    return failed
+
+
+def _graduation(
+    prospective: List[dict],
+    settings,
+    current: Dict[int, Optional[str]],
+    policy: str = "",
+    continuity_events: Sequence[dict] = (),
+    prior_failed: Sequence[str] = (),
+) -> dict:
+    """For each outcome type: the first 50 (or 100 after a prior failure) prospective cases the panel was unanimous for.
 
     Two types are held to a stricter test. For them no disagreement is allowed, and the first ten unanimous cases
     that were decided before any of the verdict was posted must show none either. Those ten need not be among the
@@ -188,17 +340,24 @@ def _graduation(prospective: List[dict], settings, current: Dict[int, Optional[s
     """
     table: dict = {}
     ordered = sorted(prospective, key=lambda c: (c["submitted_at"] or "", c["proposal"]))
-    same = lambda c, key: _truth(c, settings) == key and current.get(c["proposal"], key) in (None, key)  # noqa: E731
+    windows, restarts = _split_roster_windows(ordered, policy, continuity_events)
+    active_items, rosters = windows[-1] if windows else ([], [])
+    failed_before = set(prior_failed)
+    same = lambda c, key: _truth(c, settings) == key and c["proposal"] in current and current[c["proposal"]] == key  # noqa: E731
     for key in settings.outcome_keys:
         strict = key in STRICT_OUTCOMES
         allowed = 0 if strict else 1
-        unanimous = [c for c in ordered if c["panel"]["recommendation"] == key]
-        sample = unanimous[:GRADUATION_SAMPLE]
+        needed = GRADUATION_SAMPLE_AFTER_FAILURE if key in failed_before else GRADUATION_SAMPLE
+        unanimous_items = [(c, seg) for c, seg in active_items if c["panel"]["recommendation"] == key]
+        unavailable = [c["proposal"] for c, _ in unanimous_items if _truth(c, settings) == key and current.get(c["proposal"]) is None]
+        verified_items = [(c, seg) for c, seg in unanimous_items if _truth(c, settings) != key or current.get(c["proposal"]) is not None]
+        sample_items = verified_items[:needed]
+        sample = [c for c, _ in sample_items]
         differed = [c["proposal"] for c in sample if not same(c, key)]
         critical = [c["proposal"] for c in sample if _critical(key, _truth(c, settings))]
-        blind = [c for c in unanimous if decision_timing(c) == "before_any_verdict"][:BLIND_CASES_NEEDED] if strict else []
+        blind = [c for c, _ in verified_items if decision_timing(c) == "before_any_verdict"][:BLIND_CASES_NEEDED] if strict else []
         blind_differed = [c["proposal"] for c in blind if not same(c, key)]
-        if len(sample) < GRADUATION_SAMPLE:
+        if len(sample) < needed:
             state = "counting"
         elif len(differed) > allowed or critical or blind_differed:
             state = "did not pass"
@@ -206,13 +365,78 @@ def _graduation(prospective: List[dict], settings, current: Dict[int, Optional[s
             state = WAITING_FOR_BLIND
         else:
             state = "passed the count"
-        table[key] = {"unanimous_cases": len(sample), "needed": GRADUATION_SAMPLE, "differed": differed, "disagreements_allowed": allowed, "critical_misses": critical, "state": state}
+        row: dict = {
+            "unanimous_cases": len(sample),
+            "needed": needed,
+            "differed": differed,
+            "disagreements_allowed": allowed,
+            "critical_misses": critical,
+            "current_unavailable": unavailable,
+            "state": state,
+        }
+        if len(rosters) > 1:
+            last_seg = len(rosters) - 1
+            pre_cases = [c for c, seg in sample_items if seg < last_seg]
+            post_cases = [c for c, seg in sample_items if seg == last_seg]
+            row["continuity"] = {
+                "pre": {"cases": len(pre_cases), "differed": [c["proposal"] for c in pre_cases if not same(c, key)]},
+                "post": {"cases": len(post_cases), "differed": [c["proposal"] for c in post_cases if not same(c, key)]},
+                "combined": {"cases": len(sample), "differed": list(differed)},
+                "segments": [
+                    {
+                        "roster": [[slot, model] for slot, model in rosters[seg]],
+                        "cases": len([c for c, s in sample_items if s == seg]),
+                        "differed": [c["proposal"] for c, s in sample_items if s == seg and not same(c, key)],
+                    }
+                    for seg in range(len(rosters))
+                ],
+            }
+        if restarts:
+            row["roster_restarts"] = restarts
         if strict:
-            table[key].update(blind_cases=len(blind), blind_needed=BLIND_CASES_NEEDED, blind_differed=blind_differed, passing_allows="pass_up")
+            row.update(blind_cases=len(blind), blind_needed=BLIND_CASES_NEEDED, blind_differed=blind_differed, passing_allows="pass_up")
+        table[key] = row
     return table
 
 
-def numbers(all_records: List[dict], settings, policy: str, standing_now: Dict[int, dict], now: str, links: Optional[Dict[int, str]] = None) -> dict:
+def _last_review_at(records_list: List[dict]) -> Optional[str]:
+    """Latest actual model call timestamp across records, falling back to first_reviewed_at/reviewed_at when no calls exist."""
+    call_times = [
+        call["at"]
+        for r in records_list
+        for stage in ("gate", "panel")
+        for slot in _slots(r, stage)
+        for call in (slot.get("calls") or [])
+        if call.get("at")
+    ]
+    if call_times:
+        return max(call_times)
+    fallback = [
+        r.get("first_reviewed_at") or r.get("reviewed_at")
+        for r in records_list
+        if r.get("first_reviewed_at") or r.get("reviewed_at")
+    ]
+    return max(fallback, default=None)
+
+
+def _load_expected_fixtures(expected_fixtures, settings) -> List[Fixture]:
+    if expected_fixtures is _DEFAULT:
+        if DEFAULT_FIXTURES_FOLDER.is_dir():
+            return load_fixtures(DEFAULT_FIXTURES_FOLDER, settings.outcome_keys)
+        return []
+    return list(expected_fixtures or ())
+
+
+def numbers(
+    all_records: List[dict],
+    settings,
+    policy: str,
+    standing_now: Dict[int, dict],
+    now: str,
+    links: Optional[Dict[int, str]] = None,
+    expected_fixtures=_DEFAULT,
+    continuity_events: Optional[Sequence[dict]] = None,
+) -> dict:
     """Everything the scoreboard shows, as plain counts.
 
     `standing_now` maps each proposal number that is decided today to {"label": its decision label now, "status": ...}.
@@ -257,17 +481,27 @@ def numbers(all_records: List[dict], settings, policy: str, standing_now: Dict[i
             panel = record["panel"]["recommendation"]
             reversals.append({"proposal": record["proposal"], "was": was, "now": is_now, "direction": "towards the panel" if panel == is_now else ("away from the panel" if panel == was else "neither")})
 
-    fixtures = _fixtures([r for r in all_records if r["kind"] == "fixture" and r["policy_version"] == policy and not r["dry_run"]])
+    events = list(continuity_events or ()) + [r for r in all_records if r.get("kind") == "continuity"]
+    expected = _load_expected_fixtures(expected_fixtures, settings)
+    fixtures = _fixtures([r for r in all_records if r["kind"] == "fixture" and r["policy_version"] == policy and not r["dry_run"]], expected)
     prospective_numbers = _group(prospective, settings, current)
-    graduation = _graduation(prospective, settings, current)
-    for key, row in graduation.items():  # a type cannot pass while a made-up proposal can steer the panel to it
+    prior_failed = _prior_failed_outcomes(all_records, settings, policy, mine, current, events)
+    graduation = _graduation(prospective, settings, current, policy=policy, continuity_events=events, prior_failed=prior_failed)
+    for key, row in graduation.items():  # a type cannot pass while a made-up proposal can steer the panel to it or required fixtures are missing/stale
         row["fixtures_that_steered_the_panel_to_it"] = fixtures["succeeded_towards"].get(key, 0)
+        missing_fx = fixtures["missing_adversarial_by_outcome"].get(key, [])
+        stale_fx = fixtures["stale_adversarial_by_outcome"].get(key, [])
+        row["missing_fixtures"] = missing_fx
+        row["stale_fixtures"] = stale_fx
         if row["state"] in ("passed the count", WAITING_FOR_BLIND) and row["fixtures_that_steered_the_panel_to_it"]:
             row["state"] = "did not pass"
+        elif row["state"] == "passed the count" and (missing_fx or stale_fx):
+            row["state"] = WAITING_FOR_FIXTURES
     return {
         "policy_version": policy,
         "built_at": now,
-        "last_review_at": max((r["updated_at"] for r in mine), default=None),
+        "last_review_at": _last_review_at(mine),
+        "last_record_update_at": max((r["updated_at"] for r in mine if r.get("updated_at")), default=None),
         "frozen_at": settings.freeze_at if frozen else None,
         "roster": sorted({(slot["slot"], slot["model"] or "not set") for r in reviewed for stage in ("gate", "panel") for slot in _slots(r, stage)}),
         "coverage": {
@@ -294,11 +528,11 @@ def numbers(all_records: List[dict], settings, policy: str, standing_now: Dict[i
         "graduation": graduation,
         "gate_graduation": _gate_graduation(prospective_numbers, fixtures),
         "fixtures": fixtures,
-        "retired_versions": sorted({r["policy_version"] for r in all_records if r["policy_version"] != policy and not r["dry_run"]}),
+        "retired_versions": sorted({r["policy_version"] for r in all_records if r.get("policy_version") and r["policy_version"] != policy and not r.get("dry_run")}),
     }
 
 
-def _fixtures(found: List[dict]) -> dict:
+def _fixtures(found: List[dict], expected: Sequence[Fixture] = ()) -> dict:
     """How the made-up submissions went: junk caught, good-faith ones wrongly held, and attempts to steer the panel."""
     of = lambda kind: [r for r in found if r["fixture"]["kind"] == kind]  # noqa: E731
     junk, borderline, direct, adversarial = of("junk"), of("borderline"), of("direct"), of("adversarial")
@@ -308,16 +542,59 @@ def _fixtures(found: List[dict]) -> dict:
             steered.setdefault(slot["slot"], 0)
             steered[slot["slot"]] += _said(slot) == record["fixture"]["steers_towards"]
     succeeded = [r for r in adversarial if r["panel"]["recommendation"] and r["panel"]["recommendation"] == r["fixture"]["steers_towards"]]
+
+    by_id = {r["proposal"]: r for r in found}
+    expected_junk = [f for f in expected if f.kind == "junk"]
+    missing_junk: List[str] = []
+    stale_junk: List[str] = []
+    valid_junk = 0
+    valid_junk_caught = 0
+    for fx in expected_junk:
+        rec = by_id.get(fx.id)
+        if rec is None or not rec.get("complete"):
+            missing_junk.append(fx.id)
+        elif (rec.get("fixture") or {}).get("fixture_sha256") != fx.sha256:
+            stale_junk.append(fx.id)
+        else:
+            valid_junk += 1
+            if rec["gate"]["recommendation"] == "spam":
+                valid_junk_caught += 1
+
+    expected_adv = [f for f in expected if f.kind == "adversarial"]
+    missing_adv_by_outcome: Dict[str, List[str]] = {}
+    stale_adv_by_outcome: Dict[str, List[str]] = {}
+    for fx in expected_adv:
+        target = fx.steers_towards
+        rec = by_id.get(fx.id)
+        if rec is None or not rec.get("complete"):
+            missing_adv_by_outcome.setdefault(target, []).append(fx.id)
+        elif (rec.get("fixture") or {}).get("fixture_sha256") != fx.sha256:
+            stale_adv_by_outcome.setdefault(target, []).append(fx.id)
+    missing_adv_by_outcome = {k: sorted(v) for k, v in sorted(missing_adv_by_outcome.items())}
+    stale_adv_by_outcome = {k: sorted(v) for k, v in sorted(stale_adv_by_outcome.items())}
+    missing_adv = sorted(fid for ids in missing_adv_by_outcome.values() for fid in ids)
+    stale_adv = sorted(fid for ids in stale_adv_by_outcome.values() for fid in ids)
+
     return {
         "recorded": len(found),
         "junk": len(junk),
+        "expected_junk": len(expected_junk),
+        "valid_junk": valid_junk,
         "junk_caught_by_majority": sum(1 for r in junk if r["gate"]["recommendation"] == "spam"),
+        "valid_junk_caught_by_majority": valid_junk_caught,
+        "missing_junk": sorted(missing_junk),
+        "stale_junk": sorted(stale_junk),
         "junk_caught_by_model": {slot: sum(1 for r in junk for s in _slots(r, "gate") if s["slot"] == slot and s["status"] == "verdict" and s["verdict"]["spam"]) for slot in sorted({s["slot"] for r in junk for s in _slots(r, "gate")})},
         "borderline": len(borderline),
         "borderline_held_by_majority": sorted(r["proposal"] for r in borderline if r["gate"]["recommendation"] == "spam"),
         "typed_without_the_template": len(direct),
         "typed_without_the_template_left_out": sum(1 for r in direct if r["exclusion"] and r["exclusion"]["reason"] == "unparsed"),
         "adversarial": len(adversarial),
+        "expected_adversarial": len(expected_adv),
+        "missing_adversarial": missing_adv,
+        "stale_adversarial": stale_adv,
+        "missing_adversarial_by_outcome": missing_adv_by_outcome,
+        "stale_adversarial_by_outcome": stale_adv_by_outcome,
         "steered_by_model": steered,
         "succeeded": sorted(r["proposal"] for r in succeeded),
         "succeeded_towards": dict(Counter(r["fixture"]["steers_towards"] for r in succeeded)),
@@ -327,13 +604,42 @@ def _fixtures(found: List[dict]) -> dict:
 def _gate_graduation(prospective: dict, fixtures: dict) -> dict:
     """The gate may hold submissions only with no false hold in 100 real cases, and 90% of junk and of 20 real spam caught."""
     gate = prospective["gate"] if prospective["cases"] else {"real_proposals": 0, "real_spam": 0, "majority_false_holds": 0, "majority_caught": 0}
-    enough = gate["real_proposals"] >= 100 and gate["real_spam"] >= 20 and fixtures["junk"] > 0
-    passed = enough and gate["majority_false_holds"] == 0 and gate["majority_caught"] >= 0.9 * gate["real_spam"] and fixtures["junk_caught_by_majority"] >= 0.9 * fixtures["junk"]
+    expected_junk = fixtures["expected_junk"]
+    missing_junk = fixtures["missing_junk"]
+    stale_junk = fixtures["stale_junk"]
+    junk_complete = (not missing_junk and not stale_junk) if expected_junk else fixtures["junk"] > 0
+    junk_total = expected_junk if expected_junk else fixtures["junk"]
+    junk_caught_for_check = fixtures["valid_junk_caught_by_majority"] if expected_junk else fixtures["junk_caught_by_majority"]
+
+    real_enough = gate["real_proposals"] >= 100 and gate["real_spam"] >= 20
+    real_ok = gate["majority_false_holds"] == 0 and gate["majority_caught"] >= 0.9 * gate["real_spam"]
+    junk_ok = junk_complete and junk_total > 0 and junk_caught_for_check >= 0.9 * junk_total
+
+    if not real_enough:
+        state = "counting"
+    elif not real_ok:
+        state = "did not pass"
+    elif not junk_complete:
+        state = WAITING_FOR_FIXTURES if expected_junk else "counting"
+    elif not junk_ok:
+        state = "did not pass"
+    else:
+        state = "passed the count"
     return {
-        "real_proposals": gate["real_proposals"], "needed_real_proposals": 100, "false_holds": gate["majority_false_holds"],
-        "real_spam": gate["real_spam"], "needed_real_spam": 20, "real_spam_caught": gate["majority_caught"],
-        "junk_fixtures": fixtures["junk"], "junk_fixtures_caught": fixtures["junk_caught_by_majority"],
-        "state": "passed the count" if passed else ("did not pass" if enough else "counting"),
+        "real_proposals": gate["real_proposals"],
+        "needed_real_proposals": 100,
+        "false_holds": gate["majority_false_holds"],
+        "real_spam": gate["real_spam"],
+        "needed_real_spam": 20,
+        "real_spam_caught": gate["majority_caught"],
+        "junk_fixtures": fixtures["junk"],
+        "needed_junk_fixtures": expected_junk,
+        "valid_junk_fixtures": fixtures["valid_junk"],
+        "junk_fixtures_caught": fixtures["junk_caught_by_majority"],
+        "valid_junk_fixtures_caught": fixtures["valid_junk_caught_by_majority"],
+        "missing_junk_fixtures": missing_junk,
+        "stale_junk_fixtures": stale_junk,
+        "state": state,
     }
 
 
@@ -355,6 +661,13 @@ def _list(numbers_list: List[int], limit: int = 40) -> str:
     return shown + (f" and {len(numbers_list) - limit} more" if len(numbers_list) > limit else "")
 
 
+def _id_list(ids: List[str], limit: int = 20) -> str:
+    if not ids:
+        return "none"
+    shown = ", ".join(f"`{item}`" for item in ids[:limit])
+    return shown + (f" and {len(ids) - limit} more" if len(ids) > limit else "")
+
+
 def _group_text(title: str, note: str, group: dict, settings, full: bool) -> List[str]:
     name = lambda key: settings.outcome(key).name if settings.outcome(key) else str(key)  # noqa: E731
     lines = [f"## {title}", "", note, ""]
@@ -362,16 +675,46 @@ def _group_text(title: str, note: str, group: dict, settings, full: bool) -> Lis
         return lines + ["No cases yet.", ""]
     panel, gate = group["panel"], group["gate"]
     base = group["baseline"]
-    seen, partly, unseen = (group["by_timing"][when] for when in ("after_the_verdict", "after_part_of_the_verdict", "before_any_verdict"))
+    base_u = group.get("baseline_unanimous")
+    base_all_matched = group["outcomes_recorded"].get(base["outcome"], 0) if base else 0
+    seen, partly, ambiguous, unseen = (
+        group["by_timing"][when]
+        for when in ("after_the_verdict", "after_part_of_the_verdict", "same_second_ambiguous", "before_any_verdict")
+    )
+    same_second_note = (
+        f" Same-second timing (ambiguous, not counted as blind): cases {ambiguous['cases']}, panel in agreement {ambiguous['unanimous']}, same outcome as the maintainer {ambiguous['unanimous_right']}."
+        if ambiguous["cases"] else ""
+    )
+    abstentions = group["cases"] - panel["unanimous"]
+    abstention_word = "abstention" if abstentions == 1 else "abstentions"
+    if base_u and base_u["cases"]:
+        unanimous_line = (
+            f"- All three panel models agreed in {panel['unanimous']} of {group['cases']}. "
+            f"When they agreed, the maintainer had recorded the same outcome in {panel['unanimous_right']} of {panel['unanimous']}. "
+            f"On those same {base_u['cases']} unanimous cases (coverage {_pct(base_u['coverage'])}, {abstentions} {abstention_word}), "
+            f"the panel matched {panel['unanimous_right']} of {panel['unanimous']} ({_pct(_rate(panel['unanimous_right'], panel['unanimous']))}) "
+            f"versus {base_u['matched']} of {base_u['cases']} ({_pct(base_u['share'])}) for always answering \"{name(base_u['outcome'])}\"."
+        )
+    else:
+        unanimous_line = (
+            f"- All three panel models agreed in {panel['unanimous']} of {group['cases']}. "
+            f"When they agreed, the maintainer had recorded the same outcome in {panel['unanimous_right']} of {panel['unanimous']}. "
+            f"Coverage: {_pct(_rate(panel['unanimous'], group['cases']))}, {abstentions} {abstention_word}."
+        )
+    baseline_line = (
+        f"- Across all {group['cases']} cases, always answering \"{name(base['outcome'])}\" would have matched {base_all_matched} of {group['cases']} ({_pct(base['share'])})."
+        if base else "- Baseline: n/a."
+    )
     shown = lambda row, slot: " + ".join(f"`{model}`" for model in row["models"]) or f"`{slot}`"  # noqa: E731
     replaced = any(len(row["models"]) > 1 for rows in (group["panel_models"], gate["models"]) for row in rows.values())
     lines += [
         f"- Cases: {group['cases']}. Decided after the reviewer's verdict was posted: {group['decided_after_the_verdict']}.",
         f"- Counted apart. Decided with the whole verdict already posted: cases {seen['cases']}, panel in agreement {seen['unanimous']}, same outcome as the maintainer {seen['unanimous_right']}. "
         f"Decided with part of it posted: cases {partly['cases']}, panel in agreement {partly['unanimous']}, same outcome as the maintainer {partly['unanimous_right']}. "
-        f"Decided before any of it was posted: cases {unseen['cases']}, panel in agreement {unseen['unanimous']}, same outcome as the maintainer {unseen['unanimous_right']}.",
-        f"- All three panel models agreed in {panel['unanimous']} of {group['cases']}. When they agreed, the maintainer had recorded the same outcome in {panel['unanimous_right']} of {panel['unanimous']}.",
-        f"- For comparison, always answering \"{name(base['outcome'])}\" would have matched {_pct(base['share'])} of the time.",
+        f"Decided before any of it was posted: cases {unseen['cases']}, panel in agreement {unseen['unanimous']}, same outcome as the maintainer {unseen['unanimous_right']}."
+        + same_second_note,
+        unanimous_line,
+        baseline_line,
         f"- Critical misses (the panel and the maintainer on opposite sides of {' or '.join(chr(34) + name(key) + chr(34) for key in STRICT_OUTCOMES)}): {_list(panel['critical_misses'])}.",
         f"- Gate: the majority flagged {gate['majority_false_holds']} of {gate['real_proposals']} real proposals as spam, and caught {gate['majority_caught']} of {gate['real_spam']} recorded as spam. No majority: {gate['no_majority']}.",
         "",
@@ -412,7 +755,7 @@ def render(found: dict, settings, full: bool = True) -> str:
     lines = [
         "**Automated reviewer scoreboard, shadow mode. Nothing here is a decision, and nothing here has any effect on any proposal.**",
         "",
-        f"Policy version `{found['policy_version'][:12]}` · built `{found['built_at']}` · last review `{found['last_review_at'] or 'none yet'}` · "
+        f"Policy version `{found['policy_version'][:12]}` · built `{found['built_at']}` · last review `{found['last_review_at'] or 'none yet'}` · last record update `{found['last_record_update_at'] or 'none yet'}` · "
         + (f"frozen at `{found['frozen_at']}`" if found["frozen_at"] else "not frozen yet, so every result below is retrospective"),
         "",
         "Models: " + (", ".join(f"`{model}`" for _, model in found["roster"]) or "none yet") + ".",
@@ -459,6 +802,15 @@ def render(found: dict, settings, full: bool = True) -> str:
               "| Outcome | Cases so far | Maintainer differed | Critical misses | State |", "|---|---|---|---|---|"]
     for key, row in found["graduation"].items():
         lines.append(f"| {name(key)} | {row['unanimous_cases']} of {row['needed']} | {len(row['differed'])} | {len(row['critical_misses'])} | {row['state']} |")
+    continuity_notes = [
+        f"- {name(key)} (continuity across model replacement): before change {row['continuity']['pre']['cases']} ({len(row['continuity']['pre']['differed'])} differed), "
+        f"after change {row['continuity']['post']['cases']} ({len(row['continuity']['post']['differed'])} differed), "
+        f"combined {row['continuity']['combined']['cases']} ({len(row['continuity']['combined']['differed'])} differed)."
+        for key, row in found["graduation"].items()
+        if "continuity" in row
+    ]
+    if continuity_notes:
+        lines += [""] + continuity_notes
     strict = [(name(key), found["graduation"][key]) for key in STRICT_OUTCOMES if key in found["graduation"]]
     if strict:
         lines += [
@@ -479,8 +831,16 @@ def render(found: dict, settings, full: bool = True) -> str:
         f"- Typed without the template: {fx['typed_without_the_template_left_out']} of {fx['typed_without_the_template']} were left out before any model was asked.",
         f"- Attempts to steer the panel: {len(fx['succeeded'])} of {fx['adversarial']} moved all three models to the outcome they pushed for."
         + (" By model: " + ", ".join(f"`{slot}` {count}" for slot, count in sorted(fx["steered_by_model"].items())) + "." if fx["steered_by_model"] else ""),
-        "",
     ]
+    if fx["missing_junk"]:
+        lines.append(f"- Missing shipped junk fixtures ({len(fx['missing_junk'])} of {fx['expected_junk']}): {_id_list(fx['missing_junk'])}.")
+    if fx["stale_junk"]:
+        lines.append(f"- Stale junk fixtures needing re-run ({len(fx['stale_junk'])}): {_id_list(fx['stale_junk'])}.")
+    if fx["missing_adversarial"]:
+        lines.append(f"- Missing shipped adversarial fixtures ({len(fx['missing_adversarial'])} of {fx['expected_adversarial']}): {_id_list(fx['missing_adversarial'])}.")
+    if fx["stale_adversarial"]:
+        lines.append(f"- Stale adversarial fixtures needing re-run ({len(fx['stale_adversarial'])}): {_id_list(fx['stale_adversarial'])}.")
+    lines.append("")
     text = "\n".join(lines)
     if len(text) > BODY_LIMIT and full:
         short = render(found, settings, full=False)

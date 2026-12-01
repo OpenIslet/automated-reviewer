@@ -672,3 +672,106 @@ def test_a_decision_on_a_record_that_is_still_waiting_is_recorded_even_when_a_li
     summary = reconcile(held, PROMPTS, trial.world.source(), trial.home.comments(LOG), trial.adapters, ON, "2026-11-20T10:17:00Z", trial.results, numbers=[12])
     assert summary.left_for_later == {12: "daily_cap"} and summary.decisions_recorded == [12]
     assert trial.results[0]["decision"]["label"] == "outcome:not-taken-up" and trial.results[0]["complete"] is False
+
+
+# ---- partial-result retention across fatal faults, monotonic publish guard, and authoritative publish timestamps ------------
+
+def test_a_run_stopping_fault_on_slot_one_never_erases_earlier_completed_slots():
+    # Run 1: panel-1 hits transient faults (pending), while gate-1..3, panel-2, panel-3 succeed (5 paid calls).
+    trial = Trial(answers={"panel-1": [Transient(), Transient(), Transient(), ProviderError("google", 403, "permission_denied")]})
+    trial.run(now="2026-11-20T06:17:00Z", numbers=[2])
+    run1 = trial.logged()[2]
+    assert run1["complete"] is False and calls_in(run1) == 5
+    assert by_slot(run1, "panel")["panel-1"]["status"] == "pending"
+    assert by_slot(run1, "panel")["panel-2"]["status"] == "verdict" and by_slot(run1, "panel")["panel-3"]["status"] == "verdict"
+    actual_calls_after_run1 = sum(len(a.asked) for a in trial.adapters.values()) - 3  # exclude the 3 transient attempts that were not counted as completed calls
+    assert actual_calls_after_run1 == 5
+
+    # Run 2: panel-1 raises a run-stopping ProviderError; all 5 calls and panel-2/panel-3 verdicts MUST survive.
+    trial.forget_asked()
+    with pytest.raises(ProviderError):
+        trial.review(now="2026-11-20T07:17:00Z", numbers=[2])
+    assert len(trial.results) == 1 and calls_in(trial.results[0]) == 5
+    assert by_slot(trial.results[0], "panel")["panel-2"]["status"] == "verdict"
+    assert by_slot(trial.results[0], "panel")["panel-3"]["status"] == "verdict"
+    trial.publish(now="2026-11-20T07:30:00Z")
+    run2 = trial.logged()[2]
+    assert calls_in(run2) == 5
+    assert by_slot(run2, "panel")["panel-2"]["status"] == "verdict" and by_slot(run2, "panel")["panel-3"]["status"] == "verdict"
+
+    # Run 3: panel-1 recovers; ONLY panel-1 is called, and final saved calls == actual provider calls (6 == 6).
+    trial.forget_asked()
+    trial.run(now="2026-11-20T08:17:00Z", numbers=[2])
+    assert trial.asked() == ["panel-1"]
+    run3 = trial.logged()[2]
+    assert run3["complete"] is True and calls_in(run3) == 6
+    assert actual_calls_after_run1 + len(trial.asked()) == 6 == calls_in(run3)
+    assert all(slot["status"] == "verdict" for slot in run3["panel"]["slots"])
+
+
+def test_changing_a_slots_model_mid_review_preserves_historical_calls():
+    trial = Trial(answers={"panel-1": [Transient()] * 3})
+    trial.run(now="2026-11-20T06:17:00Z", numbers=[2])
+    assert calls_in(trial.logged()[2]) == 5
+    swapped_panel = tuple(dataclasses.replace(s, model="gpt-7-replacement") if s.slot == "panel-2" else s for s in READY.panel)
+    swapped = dataclasses.replace(READY, panel=swapped_panel)
+    trial.adapters["google"].answers["panel-1"] = [ProviderError("google", 401, "authentication_error")]
+    with pytest.raises(ProviderError):
+        trial.review(now="2026-11-20T07:17:00Z", settings=swapped, numbers=[2])
+    # Historical call on panel-2 survives even though panel-2's model changed and panel-1 aborted the run.
+    assert calls_in(trial.results[0]) == 5 and len(by_slot(trial.results[0], "panel")["panel-2"]["calls"]) == 1
+
+
+def test_publish_refuses_overwrites_that_lose_calls_or_drop_settled_verdicts():
+    import copy
+
+    trial = Trial(answers={"panel-1": [Transient()] * 3})
+    trial.run(now="2026-11-20T06:17:00Z", numbers=[2])
+    saved = trial.logged()[2]
+    assert calls_in(saved) == 5
+
+    # Truncated record missing panel-2 and panel-3 (fewer calls) is refused.
+    fewer_calls = copy.deepcopy(saved)
+    fewer_calls["panel"]["slots"] = [by_slot(fewer_calls, "panel")["panel-1"]]
+    res1 = trial.publish([fewer_calls], now="2026-11-20T07:30:00Z")
+    assert res1.edited == 0 and res1.refused == {"would_lose_calls": 1}
+    assert calls_in(trial.logged()[2]) == 5 and "panel-2" in by_slot(trial.logged()[2], "panel")
+
+    # Record keeping the call count but regressing a settled verdict back to pending is refused.
+    dropped_verdict = copy.deepcopy(saved)
+    p2 = by_slot(dropped_verdict, "panel")["panel-2"]
+    p2["status"] = "pending"
+    p2["verdict"] = None
+    p2["reason"] = "transient_error"
+    res2 = trial.publish([dropped_verdict], now="2026-11-20T07:35:00Z")
+    assert res2.edited == 0 and res2.refused == {"would_drop_verdicts": 1}
+    assert by_slot(trial.logged()[2], "panel")["panel-2"]["status"] == "verdict"
+
+
+def test_publish_uses_per_comment_timestamps_and_github_acknowledged_times():
+    trial = Trial(world=with_a_new_proposal())
+    trial.review(now="2026-11-20T06:17:00Z", numbers=[12, 2])
+    ticks = iter(["2026-11-20T06:30:01Z", "2026-11-20T06:30:05Z"])
+    summary = publish(trial.results, READY, trial.home, lambda: next(ticks))
+    assert summary.posted == 2
+    assert trial.logged()[12]["posted_at"] == "2026-11-20T06:30:01Z"
+    assert trial.logged()[2]["posted_at"] == "2026-11-20T06:30:05Z"
+
+    # When GitHub returns authoritative created_at / updated_at timestamps, publish captures them.
+    trial2 = Trial(world=with_a_new_proposal(), answers={"panel-2": [Transient()] * 3})
+    server_times = iter([
+        "2026-11-20T06:30:04Z",  # initial POST created_at (differs from client clock 06:30:00Z)
+        "2026-11-20T06:30:05Z",  # follow-up PATCH recording created_at
+        "2026-11-20T07:30:08Z",  # Run 2 verdict-bearing PATCH updated_at (differs from client clock 07:30:00Z)
+        "2026-11-20T07:30:09Z",  # follow-up PATCH recording updated_at
+    ])
+    trial2.fake.home_clock = lambda: next(server_times)
+    trial2.review(now="2026-11-20T06:17:00Z", numbers=[12])
+    trial2.publish(now="2026-11-20T06:30:00Z")
+    partial = trial2.logged()[12]
+    assert partial["first_verdict_posted_at"] == "2026-11-20T06:30:04Z" and partial["posted_at"] is None
+    trial2.review(now="2026-11-20T07:17:00Z", numbers=[12])
+    trial2.publish(now="2026-11-20T07:30:00Z")
+    settled = trial2.logged()[12]
+    assert settled["first_verdict_posted_at"] == "2026-11-20T06:30:04Z"
+    assert settled["posted_at"] == "2026-11-20T07:30:08Z"

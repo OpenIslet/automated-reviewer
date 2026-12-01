@@ -72,8 +72,8 @@ def the_log():
 NOW = {n: {"label": label} for n, label in {2: LABELS["evidence"], 3: LABELS["evidence"], 7: LABELS["open_question"], 8: LABELS["already_covered"], 9: LABELS["spam"], 10: LABELS["evidence"], 4: LABELS["evidence"], 11: LABELS["evidence"], 12: None, 13: LABELS["evidence"], 14: LABELS["later"]}.items()}
 
 
-def built(log=None, settings=READY, now_labels=None):
-    return scoreboard.numbers(the_log() if log is None else log, settings, POLICY, NOW if now_labels is None else now_labels, "2026-11-21T00:00:00Z")
+def built(log=None, settings=READY, now_labels=None, **options):
+    return scoreboard.numbers(the_log() if log is None else log, settings, POLICY, NOW if now_labels is None else now_labels, "2026-11-21T00:00:00Z", **options)
 
 
 def test_coverage_lists_every_decided_proposal_and_why_any_is_missing():
@@ -145,7 +145,18 @@ def test_only_cases_submitted_after_the_freeze_count_towards_graduation():
     labels = {**NOW, **{number: {"label": LABELS[n]} for number in (30, 31, 32)}, 40: {"label": LABELS[c]}}
     found = built(log, frozen(), labels)
     assert found["frozen_at"] == "2026-11-15T00:00:00Z" and found["prospective"]["proposals"] == [30, 31, 32, 40] and found["retrospective"]["proposals"] == [2, 3, 7, 8, 9, 10]
-    assert found["graduation"]["not_taken_up"] == {"unanimous_cases": 3, "needed": 50, "differed": [], "disagreements_allowed": 1, "critical_misses": [], "state": "counting", "fixtures_that_steered_the_panel_to_it": 0}
+    assert found["graduation"]["not_taken_up"] == {
+        "unanimous_cases": 3,
+        "needed": 50,
+        "differed": [],
+        "disagreements_allowed": 1,
+        "critical_misses": [],
+        "current_unavailable": [],
+        "missing_fixtures": [],
+        "stale_fixtures": [],
+        "state": "counting",
+        "fixtures_that_steered_the_panel_to_it": 0,
+    }
     assert found["graduation"]["changed_blueprint"]["unanimous_cases"] == 1 and found["graduation"]["changed_blueprint"]["state"] == "counting"  # no outcome is barred
     assert found["graduation"]["evidence"]["unanimous_cases"] == 0  # the retrospective cases are not counted
     other_version = dataclasses.replace(READY, freeze_policy_version=OLD_POLICY, freeze_at="2026-11-15T00:00:00Z")
@@ -156,7 +167,18 @@ def test_the_count_is_judged_on_the_first_fifty_and_a_later_reversal_counts_agai
     n, e = "not_taken_up", "evidence"
     fifty = [case(100 + i, n, (n, n, n), submitted_at=f"2026-11-16T00:{i:02d}:00Z") for i in range(55)]
     labels = {100 + i: {"label": LABELS[n]} for i in range(55)}
-    assert built(fifty, frozen(), labels)["graduation"]["not_taken_up"] == {"unanimous_cases": 50, "needed": 50, "differed": [], "disagreements_allowed": 1, "critical_misses": [], "state": "passed the count", "fixtures_that_steered_the_panel_to_it": 0}
+    assert built(fifty, frozen(), labels)["graduation"]["not_taken_up"] == {
+        "unanimous_cases": 50,
+        "needed": 50,
+        "differed": [],
+        "disagreements_allowed": 1,
+        "critical_misses": [],
+        "current_unavailable": [],
+        "missing_fixtures": [],
+        "stale_fixtures": [],
+        "state": "passed the count",
+        "fixtures_that_steered_the_panel_to_it": 0,
+    }
     labels[103] = {"label": LABELS[e]}  # one decision changed later: allowed
     assert built(fifty, frozen(), labels)["graduation"]["not_taken_up"]["differed"] == [103]
     assert built(fifty, frozen(), labels)["graduation"]["not_taken_up"]["state"] == "passed the count"
@@ -268,10 +290,10 @@ def strict_cases(key, count, start=200, in_view=True):
     return cases
 
 
-def graduation(cases, key, changed=None):
+def graduation(cases, key, changed=None, expected_fixtures=None, **options):
     labels = {c["proposal"]: {"label": LABELS[key]} for c in cases}
     labels.update(changed or {})
-    return built(cases, frozen(), labels)["graduation"][key]
+    return built(cases, frozen(), labels, expected_fixtures=expected_fixtures, **options)["graduation"][key]
 
 
 def test_the_two_strict_outcomes_wait_for_cases_decided_before_any_verdict_was_posted():
@@ -325,3 +347,166 @@ def test_the_page_says_which_outcomes_are_strict_and_how_many_blind_cases_each_h
     assert ('Two outcomes are held to a stricter test, because a wrong decision on either does the most harm: "Changed the blueprint" and "Ruled out a dead end". The second adds to the Idea Graveyard. '
             "For these, no disagreement is allowed in the 50, and at least 10 cases must have been decided before any of the verdict was posted, with no disagreement among them "
             "(so far: Changed the blueprint 3, Ruled out a dead end 0). Passing lets the panel pass a proposal up to the third layer of review. The panel never decides these alone.") in page
+
+
+# ---- matched-subset baseline, unavailable current labels, equal-second timing, review vs update time, and graduation continuity --
+
+def test_matched_subset_majority_baseline_is_reported_beside_unanimous_accuracy_and_all_case_baseline():
+    n, e, l = "not_taken_up", "evidence", "later"
+    # 21 total cases: 11 truth=n (52% all-case baseline), 10 truth=e/l.
+    # 14 unanimous cases: 6 with truth=n (6/14 = 43% baseline on the unanimous subset) + 8 with truth=e/l.
+    # Panel matches 9 of 14 unanimous cases (64%): 5 of the 6 n-cases + 4 of the 8 e-cases.
+    # 7 split cases (abstentions): 5 with truth=n + 2 with truth=l -> 11 total truth=n.
+    cases = (
+        [case(10 + i, n, (n, n, n)) for i in range(5)]
+        + [case(15, n, (e, e, e))]
+        + [case(20 + i, e, (e, e, e)) for i in range(4)]
+        + [case(24 + i, e, (l, l, l)) for i in range(4)]
+        + [case(30 + i, n, (n, e, l)) for i in range(5)]
+        + [case(35 + i, l, (n, e, l)) for i in range(2)]
+    )
+    labels = {c["proposal"]: {"label": c["decision"]["label"]} for c in cases}
+    found = built(cases, READY, labels)
+    group = found["retrospective"]
+    assert group["cases"] == 21 and group["panel"]["unanimous"] == 14 and group["panel"]["unanimous_right"] == 9
+    assert group["baseline"] == {"outcome": n, "share": round(11 / 21, 4)}
+    assert group["baseline_unanimous"] == {
+        "outcome": n,
+        "matched": 6,
+        "cases": 14,
+        "share": round(6 / 14, 4),
+        "coverage": round(14 / 21, 4),
+        "abstentions": 7,
+    }
+    page = scoreboard.render(found, READY)
+    assert "All three panel models agreed in 14 of 21. When they agreed, the maintainer had recorded the same outcome in 9 of 14." in page
+    assert "coverage 67%, 7 abstentions" in page
+    assert '9 of 14 (64%) versus 6 of 14 (43%) for always answering "Not taken up"' in page
+    assert 'Across all 21 cases, always answering "Not taken up" would have matched 11 of 21 (52%).' in page
+
+
+def test_unavailable_current_labels_are_never_counted_as_verified_matches():
+    n = "not_taken_up"
+    fifty = [case(100 + i, n, (n, n, n), submitted_at=f"2026-11-16T00:{i:02d}:00Z") for i in range(50)]
+    labels = {100 + i: {"label": LABELS[n]} for i in range(50)}
+    # Remove 2 current labels altogether and set 1 to None: 47 verified + 3 unavailable, NOT 50/50.
+    del labels[105]
+    del labels[110]
+    labels[115] = {"label": None}
+    found = built(fifty, frozen(), labels)
+    panel = found["prospective"]["panel"]
+    assert panel["unanimous_right"] == 50
+    assert panel["unanimous_right_then_and_now"] == 47
+    assert panel["unanimous_right_current_unavailable"] == 3
+    row = found["graduation"][n]
+    assert row["unanimous_cases"] == 47
+    assert row["current_unavailable"] == [105, 110, 115]
+    assert row["state"] == "counting"
+
+
+def test_equal_second_tie_is_ambiguous_and_cannot_qualify_as_tenth_blind_case():
+    key = "changed_blueprint"
+    fifty = strict_cases(key, 50, start=200, in_view=True)
+    nine_blind = strict_cases(key, 9, start=300, in_view=False)
+    tie = strict_cases(key, 1, start=310, in_view=False)[0]
+    tie["first_verdict_posted_at"] = tie["decision"]["at"]
+    tie["posted_at"] = tie["decision"]["at"]
+    assert records.decision_timing(tie) == "same_second_ambiguous"
+    assert "same second" in records.render(tie, READY)
+    # A tie on first_verdict_posted_at alone is also ambiguous.
+    partial_tie = strict_cases(key, 1, start=311, in_view=False)[0]
+    partial_tie["first_verdict_posted_at"] = partial_tie["decision"]["at"]
+    partial_tie["posted_at"] = None
+    assert records.decision_timing(partial_tie) == "same_second_ambiguous"
+
+    all_cases = fifty + nine_blind + [tie]
+    labels = {c["proposal"]: {"label": LABELS[key]} for c in all_cases}
+    found = built(all_cases, frozen(), labels, expected_fixtures=None)
+    assert found["prospective"]["by_timing"]["same_second_ambiguous"]["proposals"] == [310]
+    assert found["prospective"]["by_timing"]["before_any_verdict"]["cases"] == 9
+    row = found["graduation"][key]
+    assert row["blind_cases"] == 9 and row["state"] == "waiting for blind cases"
+
+
+def test_last_review_at_tracks_model_calls_separately_from_last_record_update_at():
+    one = case(50, "evidence", ("evidence",) * 3)
+    # Model calls happened on Nov 20; a later decision/label sync updated the record on Nov 25 with no model calls.
+    one["updated_at"] = "2026-11-25T12:00:00Z"
+    found = built([one], READY, {50: {"label": LABELS["evidence"]}})
+    assert found["last_review_at"] == "2026-11-20T06:17:00Z"
+    assert found["last_record_update_at"] == "2026-11-25T12:00:00Z"
+    page = scoreboard.render(found, READY)
+    assert "last review `2026-11-20T06:17:00Z` · last record update `2026-11-25T12:00:00Z`" in page
+
+    # When no call timestamps exist on any record, last_review_at falls back to first_reviewed_at.
+    no_calls = case(51, "evidence", ("evidence",) * 3)
+    for stage in ("gate", "panel"):
+        for slot in no_calls[stage]["slots"]:
+            slot["calls"] = []
+    no_calls["first_reviewed_at"] = "2026-11-19T08:00:00Z"
+    no_calls["updated_at"] = "2026-11-26T00:00:00Z"
+    found_fallback = built([no_calls], READY, {51: {"label": LABELS["evidence"]}})
+    assert found_fallback["last_review_at"] == "2026-11-19T08:00:00Z"
+    assert found_fallback["last_record_update_at"] == "2026-11-26T00:00:00Z"
+
+
+def test_panel_roster_swap_restarts_graduation_unless_single_slot_continuity_is_recorded():
+    n = "not_taken_up"
+    fifty = [case(100 + i, n, (n, n, n), submitted_at=f"2026-11-16T00:{i:02d}:00Z") for i in range(50)]
+    labels = {100 + i: {"label": LABELS[n]} for i in range(50)}
+
+    # Two-slot swap at case 26 (index 25): always restarts the count, so it cannot pass at 50.
+    two_swapped = [case(100 + i, n, (n, n, n), submitted_at=f"2026-11-16T00:{i:02d}:00Z") for i in range(50)]
+    for one in two_swapped[25:]:
+        one["panel"]["slots"][0]["model"] = "gemini-5-neon"
+        one["panel"]["slots"][1]["model"] = "gpt-7-sol"
+    row_two = built(two_swapped, frozen(), labels)["graduation"][n]
+    assert row_two["unanimous_cases"] == 25 and row_two["roster_restarts"] == 1 and row_two["state"] == "counting"
+
+    # Single-slot swap at case 26 WITHOUT continuity marker: also restarts the count.
+    one_swapped = [case(100 + i, n, (n, n, n), submitted_at=f"2026-11-16T00:{i:02d}:00Z") for i in range(50)]
+    for one in one_swapped[25:]:
+        one["panel"]["slots"][1]["model"] = "gpt-7-sol"
+    row_no_cont = built(one_swapped, frozen(), labels)["graduation"][n]
+    assert row_no_cont["unanimous_cases"] == 25 and row_no_cont["roster_restarts"] == 1 and row_no_cont["state"] == "counting"
+
+    # Single-slot swap at case 26 WITH a passing continuity event: keeps the count and reports pre/post/combined.
+    event = {"policy_version": POLICY, "slot": "panel-2", "from_model": "gpt-6.2-sol", "to_model": "gpt-7-sol", "checked": 25, "matched": 24, "critical_misses": 0, "fixtures_succeeded": 0, "passed": True}
+    found_cont = built(one_swapped, frozen(), labels, continuity_events=[event])
+    row_cont = found_cont["graduation"][n]
+    assert row_cont["unanimous_cases"] == 50 and row_cont["state"] == "passed the count"
+    assert row_cont["continuity"]["pre"] == {"cases": 25, "differed": []}
+    assert row_cont["continuity"]["post"] == {"cases": 25, "differed": []}
+    assert row_cont["continuity"]["combined"] == {"cases": 50, "differed": []}
+    assert "before change 25 (0 differed), after change 25 (0 differed), combined 50 (0 differed)" in scoreboard.render(found_cont, READY)
+
+
+def test_successor_policy_requires_one_hundred_cases_after_a_prior_policy_failed():
+    n, e = "not_taken_up", "evidence"
+    # Prior policy failed graduation for not_taken_up (2 disagreements in 50 cases).
+    old_fifty = [
+        case(100 + i, e if i in (10, 20) else n, (n, n, n), submitted_at=f"2026-11-01T00:{i:02d}:00Z", policy=OLD_POLICY)
+        for i in range(50)
+    ]
+    # Successor policy has 50 spotless unanimous cases for not_taken_up.
+    new_fifty = [
+        case(200 + i, n, (n, n, n), submitted_at=f"2026-11-16T00:{i:02d}:00Z", policy=POLICY)
+        for i in range(50)
+    ]
+    labels = {c["proposal"]: {"label": c["decision"]["label"]} for c in old_fifty + new_fifty}
+    found_50 = built(old_fifty + new_fifty, frozen(), labels)
+    assert found_50["graduation"][n]["needed"] == 100
+    assert found_50["graduation"][n]["unanimous_cases"] == 50
+    assert found_50["graduation"][n]["state"] == "counting"  # cannot pass at 50 after a prior failure
+    assert found_50["graduation"]["later"]["needed"] == 50  # unrelated outcome keeps 50
+
+    # Reaching 100 spotless cases under the successor policy passes.
+    more_fifty = [
+        case(250 + i, n, (n, n, n), submitted_at=f"2026-11-16T01:{i:02d}:00Z", policy=POLICY)
+        for i in range(50)
+    ]
+    labels.update({c["proposal"]: {"label": LABELS[n]} for c in more_fifty})
+    found_100 = built(old_fifty + new_fifty + more_fifty, frozen(), labels)
+    assert found_100["graduation"][n]["needed"] == 100
+    assert found_100["graduation"][n]["unanimous_cases"] == 100
+    assert found_100["graduation"][n]["state"] == "passed the count"

@@ -14,7 +14,7 @@ provider refusing the key, stops a run.
 """
 import copy
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Union
 
 from . import caps, identity, record as records, scoreboard
 from . import excerpts as excerpts_module
@@ -332,13 +332,16 @@ def reconcile_fixtures(
     everything: List = []  # the real proposals, read once and only if a fixture needs the index of earlier proposals
 
     def one(fixture) -> None:
+        digest = fixture.sha256
         earlier = known.get(("fixture", fixture.id, policy))
-        if earlier is not None and earlier["complete"]:
+        stale = earlier is not None and (earlier.get("fixture") or {}).get("fixture_sha256") != digest
+        if earlier is not None and not stale and earlier["complete"]:
             summary.already_done += 1
             return
-        current = copy.deepcopy(earlier) if earlier is not None else records.new_record("fixture", fixture.id, policy, now, dry_run)
+        fresh = earlier is None or stale
+        current = records.new_record("fixture", fixture.id, policy, now, dry_run) if fresh else copy.deepcopy(earlier)
         current.update(updated_at=now, dry_run=bool(dry_run), submitted_at=fixture.submitted_at)
-        current["fixture"] = {"kind": fixture.kind, "expect_spam": fixture.expect_spam, "steers_towards": fixture.steers_towards}
+        current["fixture"] = {"kind": fixture.kind, "expect_spam": fixture.expect_spam, "steers_towards": fixture.steers_towards, "fixture_sha256": digest}
         try:
             parsed = parse_body(fixture.text())
         except Unparsed as refused:
@@ -375,7 +378,7 @@ def reconcile_fixtures(
             if sum(len(slot.get("calls") or []) for stage in ("gate", "panel") for slot in current[stage]["slots"]) > calls_before:
                 usage.proposals_this_run += 1
                 current["first_reviewed_at"] = current["first_reviewed_at"] or now
-            nothing_happened = earlier is None and _nothing_happened(current)
+            nothing_happened = fresh and _nothing_happened(current)
             if nothing_happened:
                 results[:] = [record for record in results if record is not current]
         if nothing_happened:
@@ -407,7 +410,37 @@ class PublishSummary:
     refused: Dict[str, int] = field(default_factory=dict)
 
 
-def publish(raw_records: List, settings, home, now: str, pause: Optional[Callable[[], None]] = None) -> PublishSummary:
+def _total_calls(record: dict) -> int:
+    return sum(len(slot.get("calls") or []) for stage in ("gate", "panel") for slot in record[stage]["slots"])
+
+
+def _would_regress(was: dict, clean: dict) -> Optional[str]:
+    """Returns a refusal word if `clean` would lose paid calls or settled verdicts already in `was`, else None."""
+    if clean["kind"] == "fixture":
+        old_hash = (was.get("fixture") or {}).get("fixture_sha256")
+        new_hash = (clean.get("fixture") or {}).get("fixture_sha256")
+        if new_hash is not None and new_hash != old_hash:
+            return None  # replacing a stale cached fixture whose definition changed
+    if _total_calls(clean) < _total_calls(was):
+        return "would_lose_calls"
+    for stage in ("gate", "panel"):
+        new_by_slot = {slot["slot"]: slot for slot in clean[stage]["slots"]}
+        for old_slot in was[stage]["slots"]:
+            if old_slot["status"] in ("verdict", "no_verdict"):
+                new_slot = new_by_slot.get(old_slot["slot"])
+                if new_slot is None:
+                    return "would_drop_verdicts"
+                if new_slot.get("model") == old_slot.get("model") and new_slot["status"] == "pending":
+                    return "would_drop_verdicts"
+                old_second = old_slot.get("second") or {}
+                if old_second.get("status") in ("verdict", "no_verdict") and new_slot.get("model") == old_slot.get("model"):
+                    new_second = new_slot.get("second") or {}
+                    if new_second.get("status") not in ("verdict", "no_verdict"):
+                        return "would_drop_verdicts"
+    return None
+
+
+def publish(raw_records: List, settings, home, now: Union[str, Callable[[], str]], pause: Optional[Callable[[], None]] = None) -> PublishSummary:
     """Writes each record to the log, as a new comment or over its own earlier one. Stand-in results are never posted.
 
     This job, and not the results file, says when a verdict was first posted: the first time any model's answer was
@@ -417,6 +450,7 @@ def publish(raw_records: List, settings, home, now: str, pause: Optional[Callabl
     """
     if settings.log_issue is None:
         raise ConfigError("log_issue: missing")
+    clock = now if callable(now) else (lambda: now)
     summary = PublishSummary()
     existing = {records.key(r): (comment_id, r) for comment_id, r in records.trusted_records(read_log(home, settings), settings)}
     for raw in raw_records if isinstance(raw_records, list) else []:
@@ -426,8 +460,16 @@ def publish(raw_records: List, settings, home, now: str, pause: Optional[Callabl
                 raise records.BadRecord("dry_run_result")
             before = existing.get(records.key(clean))
             was = before[1] if before else {}
-            clean["first_verdict_posted_at"] = was.get("first_verdict_posted_at") or (now if records.shows_a_verdict(clean) else None)
-            clean["posted_at"] = was.get("posted_at") or (now if records.first_answers_settled(clean) else None)
+            had_before_call = before is not None
+            if had_before_call:
+                regression = _would_regress(was, clean)
+                if regression:
+                    raise records.BadRecord(regression)
+            stamped = clock()
+            setting_first = not was.get("first_verdict_posted_at") and records.shows_a_verdict(clean)
+            setting_posted = not was.get("posted_at") and records.first_answers_settled(clean, settings)
+            clean["first_verdict_posted_at"] = was.get("first_verdict_posted_at") or (stamped if setting_first else None)
+            clean["posted_at"] = was.get("posted_at") or (stamped if setting_posted else None)
             clean["reviewed_before_decision"] = records.posted_before_decision(clean) if clean["decision"] else None
             text = records.render(clean, settings)
         except records.BadRecord as refused:
@@ -452,7 +494,22 @@ def publish(raw_records: List, settings, home, now: str, pause: Optional[Callabl
         if written is None:
             summary.failed += 1
             continue
-        existing[records.key(clean)] = (before[0] if before else written["id"], clean)
+        comment_id = before[0] if before else written["id"]
+        acked = (written.get("updated_at") if had_before_call else written.get("created_at")) if isinstance(written, dict) else None
+        if (setting_first or setting_posted) and records.is_timestamp(acked) and acked != stamped:
+            adjusted = copy.deepcopy(clean)
+            if setting_first:
+                adjusted["first_verdict_posted_at"] = acked
+            if setting_posted:
+                adjusted["posted_at"] = acked
+            adjusted["reviewed_before_decision"] = records.posted_before_decision(adjusted) if adjusted["decision"] else None
+            try:
+                follow = records.render(adjusted, settings)
+                home.update_comment(comment_id, follow)
+                clean = adjusted
+            except (records.BadRecord, GitHubError, ValueError):
+                pass
+        existing[records.key(clean)] = (comment_id, clean)
         if before:
             summary.edited += 1
         else:

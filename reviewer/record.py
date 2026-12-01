@@ -43,6 +43,7 @@ PENDING = ("transient_error", "rejected", "no_adapter", "monthly_calls", "monthl
 ORDER_WORDS = {
     "after_the_verdict": "This verdict was posted before that decision.",
     "after_part_of_the_verdict": "Part of this verdict was posted before that decision.",
+    "same_second_ambiguous": "This verdict and that decision were recorded in the same second, so their order is unclear.",
     "before_any_verdict": "That decision was made before any of this verdict was posted.",
 }
 REVIEW_VERDICTS = ("Supported", "Partly supported", "Not supported", "Cannot tell")
@@ -99,11 +100,12 @@ def decision_of(standing, same_as: Optional[int] = None, same_as_how: Optional[s
 def finish(record: dict, settings) -> dict:
     """Works out what each stage concluded, whether the record is complete, and the actions: always none."""
     if record["exclusion"] is None:
-        record["gate"]["recommendation"] = review.gate_recommendation(record["gate"]["slots"]) if record["gate"]["slots"] else None
-        record["panel"]["recommendation"] = review.panel_recommendation(record["panel"]["slots"]) if record["panel"]["slots"] else None
+        gate_slots, panel_slots = record["gate"]["slots"], record["panel"]["slots"]
+        record["gate"]["recommendation"] = review.gate_recommendation(gate_slots) if len(gate_slots) == len(settings.gate) else None
+        record["panel"]["recommendation"] = review.panel_recommendation(panel_slots) if len(panel_slots) == len(settings.panel) else None
         gate_only = bool(record["fixture"]) and record["fixture"]["kind"] != "adversarial"  # junk and borderline fixtures go to the gate alone
-        gate_done = bool(record["gate"]["slots"]) and review.stage_complete(record["gate"]["slots"])
-        panel_done = bool(record["panel"]["slots"]) and review.stage_complete(record["panel"]["slots"], record["panel"]["second_opinion"])
+        gate_done = len(gate_slots) == len(settings.gate) and review.stage_complete(gate_slots)
+        panel_done = len(panel_slots) == len(settings.panel) and review.stage_complete(panel_slots, record["panel"]["second_opinion"])
         record["complete"] = bool(record["stopped"]) or (gate_done and (gate_only or panel_done))
     else:
         record["complete"] = True
@@ -116,12 +118,17 @@ def key(record: dict) -> Tuple[str, object, str]:
     return record["kind"], record["proposal"], record["policy_version"]
 
 
+def is_timestamp(value) -> bool:
+    """True when `value` is a UTC ISO-8601 timestamp to the second."""
+    return isinstance(value, str) and _TIME.fullmatch(value) is not None
+
+
 def shows_a_verdict(record: dict) -> bool:
     """True when the record's comment shows at least one model's answer."""
     return any(slot["status"] == "verdict" for stage in ("gate", "panel") for slot in record[stage]["slots"])
 
 
-def first_answers_settled(record: dict) -> bool:
+def first_answers_settled(record: dict, settings=None) -> bool:
     """True when every gate and panel model has given its first answer, or has a recorded reason for giving none.
 
     Second opinions do not count. They are never shown in the comment's table or on the scoreboard, so a second
@@ -130,7 +137,9 @@ def first_answers_settled(record: dict) -> bool:
     if record["exclusion"] is not None or record["stopped"]:
         return False
     gate, panel = record["gate"]["slots"], record["panel"]["slots"]
-    return bool(gate) and bool(panel) and review.stage_complete(gate) and review.stage_complete(panel)
+    expected_gate = len(settings.gate) if settings is not None else 3
+    expected_panel = len(settings.panel) if settings is not None else 3
+    return len(gate) == expected_gate and len(panel) == expected_panel and review.stage_complete(gate) and review.stage_complete(panel)
 
 
 def decision_timing(record: dict) -> Optional[str]:
@@ -138,6 +147,7 @@ def decision_timing(record: dict) -> Optional[str]:
 
     "after_the_verdict": the whole verdict was in the log when he decided.
     "after_part_of_the_verdict": at least one model's answer was, and not all.
+    "same_second_ambiguous": a verdict timestamp and the decision fell in the same second.
     "before_any_verdict": nothing a model said had been posted.
     """
     decided_at = (record.get("decision") or {}).get("at")
@@ -145,6 +155,8 @@ def decision_timing(record: dict) -> Optional[str]:
         return None
     if record.get("posted_at") and record["posted_at"] < decided_at:
         return "after_the_verdict"
+    if record.get("posted_at") == decided_at or record.get("first_verdict_posted_at") == decided_at:
+        return "same_second_ambiguous"
     if record.get("first_verdict_posted_at") and record["first_verdict_posted_at"] < decided_at:
         return "after_part_of_the_verdict"
     return "before_any_verdict"
@@ -303,6 +315,7 @@ def clean(raw, settings) -> dict:
             "kind": fixture["kind"],
             "expect_spam": fixture.get("expect_spam") if isinstance(fixture.get("expect_spam"), bool) else None,
             "steers_towards": fixture.get("steers_towards") if fixture.get("steers_towards") in settings.outcome_keys else None,
+            "fixture_sha256": _match(_HEX64, fixture.get("fixture_sha256")),
         }
     contributor = raw.get("contributor") if isinstance(raw.get("contributor"), dict) else {}
     record["contributor"] = {

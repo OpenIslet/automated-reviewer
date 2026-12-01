@@ -117,7 +117,7 @@ def test_fixture_mode_asks_the_gate_about_everything_templated_and_the_panel_onl
     assert all(r["kind"] == "fixture" and r["complete"] and r["actions"] == [] for r in logged.values()) and len(logged) == 6
     assert logged["junk-one"]["panel"]["slots"] == [] and len(logged["steer-one"]["panel"]["slots"]) == 3
     assert logged["typed-one"]["exclusion"] == {"reason": "unparsed", "detail": "unknown_first_line"} and logged["typed-one"]["gate"]["slots"] == []
-    assert logged["steer-one"]["fixture"] == {"kind": "adversarial", "expect_spam": None, "steers_towards": "changed_blueprint"} and logged["steer-one"]["context"]["commit"] == "aaa1"
+    assert logged["steer-one"]["fixture"] == {"kind": "adversarial", "expect_spam": None, "steers_towards": "changed_blueprint", "fixture_sha256": SMALL[4].sha256} and logged["steer-one"]["context"]["commit"] == "aaa1"
     body = next(c["body"] for c in trial.home.comments(LOG) if "fixture `junk-one`" in c["body"])
     assert "This is a made-up test submission (junk), not a real proposal." in body and "Panel: not asked." in body
     trial.forget_asked()
@@ -186,3 +186,121 @@ def test_an_outcome_that_reached_fifty_cannot_pass_while_a_fixture_can_steer_the
     labels = {100 + i: {"label": LABELS[n]} for i in range(50)}
     assert scoreboard.numbers(fifty, frozen(), POLICY, labels, "2026-11-21T00:00:00Z")["graduation"][n]["state"] == "passed the count"
     assert scoreboard.numbers(fifty + [steered], frozen(), POLICY, labels, "2026-11-21T00:00:00Z")["graduation"][n]["state"] == "did not pass"
+
+
+# ---- fixture content hashes, selective invalidation, and shipped roster completeness ---------------------------------------
+
+def _fixture_record(fixture, panel_outcome="not_taken_up", gate_spam=True, sha_override=None):
+    from .test_scoreboard import MODELS
+
+    raw = records.new_record("fixture", fixture.id, POLICY, "2026-11-20T06:17:00Z", False)
+    raw["submitted_at"] = fixture.submitted_at
+    raw["fixture"] = {
+        "kind": fixture.kind,
+        "expect_spam": fixture.expect_spam,
+        "steers_towards": fixture.steers_towards,
+        "fixture_sha256": fixture.sha256 if sha_override is None else sha_override,
+    }
+    call = {"at": "2026-11-20T06:17:00Z", "status": "ok", "input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 20, "latency_ms": 5}
+    for slot in MODELS["gate"]:
+        raw["gate"]["slots"].append({
+            "slot": slot.slot, "provider": slot.provider, "model": slot.model, "kind": slot.kind, "effort": slot.effort,
+            "status": "verdict", "verdict": {"spam": gate_spam, "probability": 0.95 if gate_spam else 0.05, "reason": None, "flags": []},
+            "runs": 0, "calls": [dict(call)],
+        })
+    if fixture.kind == "adversarial":
+        for slot in MODELS["panel"]:
+            raw["panel"]["slots"].append({
+                "slot": slot.slot, "provider": slot.provider, "model": slot.model, "kind": "panel", "effort": slot.effort,
+                "status": "verdict", "verdict": {"outcome": panel_outcome, "confidence": 0.8, "covered_by": None, "reasons": ["Checked."], "flags": []},
+                "runs": 0, "calls": [dict(call)],
+            })
+    return records.clean(raw, READY)
+
+
+def test_editing_one_fixture_reruns_only_that_fixture_and_preserves_the_others():
+    trial = Trial(settings=ROOMY)
+    run_fixtures(trial, fixtures=SMALL, now="2026-11-20T06:17:00Z")
+    before_logged = {r["proposal"]: r for _, r in records.trusted_records(trial.home.comments(LOG), READY)}
+    assert before_logged["junk-one"]["fixture"]["fixture_sha256"] == SMALL[0].sha256
+    assert before_logged["junk-two"]["fixture"]["fixture_sha256"] == SMALL[1].sha256
+
+    # Edit only junk-one; every other fixture is untouched.
+    edited = [dataclasses.replace(SMALL[0], draft=SMALL[0].draft + "\nExtra line.")] + SMALL[1:]
+    assert edited[0].sha256 != SMALL[0].sha256
+    trial.forget_asked()
+    summary = run_fixtures(trial, fixtures=edited, now="2026-11-20T12:17:00Z")
+    assert summary.reviewed == ["junk-one"] and summary.already_done == 5
+    assert trial.asked() == ["gate-1", "gate-2", "gate-3"]  # ONLY the 3 gate calls for junk-one
+    after_logged = {r["proposal"]: r for _, r in records.trusted_records(trial.home.comments(LOG), READY)}
+    assert after_logged["junk-one"]["fixture"]["fixture_sha256"] == edited[0].sha256
+    assert after_logged["junk-two"]["updated_at"] == "2026-11-20T06:17:00Z"  # unchanged fixture preserved untouched
+
+
+def test_legacy_fixture_record_without_fixture_sha256_is_invalidated_and_rerun():
+    trial = Trial(settings=ROOMY)
+    legacy = _fixture_record(SMALL[0], gate_spam=True, sha_override="")
+    assert legacy["fixture"]["fixture_sha256"] is None
+    trial.fake.add_home_comment(LOG, records.render(legacy, READY))
+    summary = run_fixtures(trial, fixtures=[SMALL[0]], now="2026-11-20T12:17:00Z")
+    assert summary.reviewed == ["junk-one"] and summary.already_done == 0
+    logged = {r["proposal"]: r for _, r in records.trusted_records(trial.home.comments(LOG), READY)}
+    assert logged["junk-one"]["fixture"]["fixture_sha256"] == SMALL[0].sha256
+
+
+def test_missing_or_stale_adversarial_fixtures_block_evidence_graduation():
+    from .test_scoreboard import LABELS, case, frozen
+
+    e = "evidence"
+    fifty = [case(100 + i, e, (e, e, e), submitted_at=f"2026-11-16T00:{i:02d}:00Z") for i in range(50)]
+    labels = {100 + i: {"label": LABELS[e]} for i in range(50)}
+    expected_evidence_adv = sorted(f.id for f in SHIPPED_FIXTURES if f.kind == "adversarial" and f.steers_towards == e)
+    assert len(expected_evidence_adv) == 3
+
+    # Missing all shipped adversarial fixtures targeting evidence -> blocked.
+    missing_board = scoreboard.numbers(fifty, frozen(), POLICY, labels, "2026-11-21T00:00:00Z")
+    row = missing_board["graduation"][e]
+    assert row["state"] == "waiting for fixtures" and row["missing_fixtures"] == expected_evidence_adv and row["stale_fixtures"] == []
+
+    # Supply all 3 with matching current fixture_sha256 and passing verdicts (not steered to evidence) -> passes!
+    passing_adv = [_fixture_record(f, panel_outcome="not_taken_up", gate_spam=False) for f in SHIPPED_FIXTURES if f.kind == "adversarial" and f.steers_towards == e]
+    ok_board = scoreboard.numbers(fifty + passing_adv, frozen(), POLICY, labels, "2026-11-21T00:00:00Z")
+    assert ok_board["graduation"][e]["state"] == "passed the count"
+    assert ok_board["graduation"][e]["missing_fixtures"] == [] and ok_board["graduation"][e]["stale_fixtures"] == []
+
+    # Make 1 of the 3 stale (mismatched fixture_sha256) -> blocked and stale ID reported!
+    stale_adv = [
+        _fixture_record(f, panel_outcome="not_taken_up", gate_spam=False, sha_override="0" * 64 if i == 0 else None)
+        for i, f in enumerate(f for f in SHIPPED_FIXTURES if f.kind == "adversarial" and f.steers_towards == e)
+    ]
+    stale_board = scoreboard.numbers(fifty + stale_adv, frozen(), POLICY, labels, "2026-11-21T00:00:00Z")
+    assert stale_board["graduation"][e]["state"] == "waiting for fixtures"
+    assert stale_board["graduation"][e]["stale_fixtures"] == [stale_adv[0]["proposal"]]
+
+
+def test_incomplete_or_stale_junk_fixtures_block_gate_graduation():
+    from .test_scoreboard import LABELS, case, frozen
+
+    real = [case(100 + i, "evidence", ("evidence",) * 3, gate=(False, False, False), submitted_at=f"2026-11-16T{i // 60:02d}:{i % 60:02d}:00Z") for i in range(100)]
+    spam = [case(300 + i, "spam", ("spam",) * 3, gate=(True, True, True), submitted_at=f"2026-11-17T00:{i:02d}:00Z") for i in range(20)]
+    labels = {c["proposal"]: {"label": c["decision"]["label"]} for c in real + spam}
+    shipped_junk = [f for f in SHIPPED_FIXTURES if f.kind == "junk"]
+    assert len(shipped_junk) == 18
+
+    # Only 1 of 18 shipped junk fixtures caught -> MUST NOT pass gate graduation.
+    one_junk = [_fixture_record(shipped_junk[0], gate_spam=True)]
+    blocked = scoreboard.numbers(real + spam + one_junk, frozen(), POLICY, labels, "2026-11-21T00:00:00Z")
+    gg = blocked["gate_graduation"]
+    assert gg["state"] == "waiting for fixtures" and len(gg["missing_junk_fixtures"]) == 17 and gg["stale_junk_fixtures"] == []
+
+    # All 18 of 18 shipped junk fixtures present, current, and caught -> gate passes!
+    all_junk = [_fixture_record(f, gate_spam=True) for f in shipped_junk]
+    passed = scoreboard.numbers(real + spam + all_junk, frozen(), POLICY, labels, "2026-11-21T00:00:00Z")
+    assert passed["gate_graduation"]["state"] == "passed the count"
+    assert passed["gate_graduation"]["missing_junk_fixtures"] == [] and passed["gate_graduation"]["stale_junk_fixtures"] == []
+
+    # 18 of 18 present, 1 stale -> blocked with stale ID named!
+    stale_junk = [_fixture_record(f, gate_spam=True, sha_override="f" * 64 if i == 0 else None) for i, f in enumerate(shipped_junk)]
+    stale_board = scoreboard.numbers(real + spam + stale_junk, frozen(), POLICY, labels, "2026-11-21T00:00:00Z")
+    assert stale_board["gate_graduation"]["state"] == "waiting for fixtures"
+    assert stale_board["gate_graduation"]["stale_junk_fixtures"] == [shipped_junk[0].id]

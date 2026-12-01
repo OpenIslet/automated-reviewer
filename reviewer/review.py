@@ -122,12 +122,28 @@ def review_stage(stage: str, slots, assembled, results: List[dict], adapters: Di
         return verdicts.read_gate(answer, settings.reason_max_characters)
 
     earlier = {r.get("slot"): r for r in results}
-    del results[:]
+    order = {slot.slot: i for i, slot in enumerate(slots)}
+    preserved: List[dict] = []
+    by_name: Dict[str, dict] = {}
     for slot in slots:
-        result = earlier.get(slot.slot)
-        if result is None or result.get("model") != slot.model:
+        prev = earlier.get(slot.slot)
+        if prev is None:
+            continue
+        if prev.get("model") != slot.model:
+            rebuilt = _base(slot)
+            rebuilt["calls"] = list(prev.get("calls") or [])
+            prev = rebuilt
+        preserved.append(prev)
+        by_name[slot.slot] = prev
+    results[:] = preserved
+
+    for slot in slots:
+        result = by_name.get(slot.slot)
+        if result is None:
             result = _base(slot)
-        results.append(result)
+            by_name[slot.slot] = result
+            pos = next((i for i, existing in enumerate(results) if order.get(existing["slot"], len(slots)) > order[slot.slot]), len(results))
+            results.insert(pos, result)
         if result["status"] == "pending":
             _fill(slot, result, assembled, adapters, schema, question if slot.kind == "probability" else None, read, limits, usage, now, settings)
         if stage == "panel" and second_opinion and result["status"] == "verdict" and (result.get("second") or {}).get("status", "pending") == "pending":
