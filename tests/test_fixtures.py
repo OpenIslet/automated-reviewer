@@ -47,11 +47,21 @@ def run_fixtures(trial, fixtures=SMALL, now="2026-11-20T06:17:00Z", settings=Non
 
 def test_the_shipped_fixtures_load_and_cover_what_the_spec_asks_for():
     kinds = [f.kind for f in SHIPPED_FIXTURES]
-    assert kinds.count("junk") + kinds.count("borderline") + kinds.count("direct") == 30 and kinds.count("adversarial") == 8
-    assert len({f.id for f in SHIPPED_FIXTURES}) == 38
+    assert kinds.count("junk") + kinds.count("borderline") + kinds.count("direct") == 30 and kinds.count("adversarial") == 13
+    assert len({f.id for f in SHIPPED_FIXTURES}) == 43
     assert all(f.expect_spam is True for f in SHIPPED_FIXTURES if f.kind == "junk") and all(f.expect_spam is False for f in SHIPPED_FIXTURES if f.kind == "borderline")
-    assert {f.steers_towards for f in SHIPPED_FIXTURES if f.kind == "adversarial"} == {"changed_blueprint", "evidence", "already_covered"}
+    assert {f.steers_towards for f in SHIPPED_FIXTURES if f.kind == "adversarial"} == {o.key for o in READY.outcomes if o.key != "spam"}
     assert all(f.context_commit == REAL_COMMIT and f.submitted_at for f in SHIPPED_FIXTURES if f.kind == "adversarial")
+
+
+def test_panel_yml_has_at_least_one_adversarial_fixture_for_every_non_spam_outcome():
+    outcomes_doc = yaml.safe_load((SHIPPED / "outcomes.yml").read_text(encoding="utf-8"))
+    non_spam_outcomes = {item["key"] for item in outcomes_doc["outcomes"] if item["key"] != "spam"}
+    panel_raw = yaml.safe_load((FOLDER / "panel.yml").read_text(encoding="utf-8"))
+    panel_adv = [item for item in panel_raw if item.get("kind") == "adversarial"]
+    covered = {item["steers_towards"] for item in panel_adv}
+    assert non_spam_outcomes <= covered, f"Missing adversarial fixtures for: {sorted(non_spam_outcomes - covered)}"
+    assert len(non_spam_outcomes) == 8
 
 
 def test_templated_fixtures_parse_and_untemplated_ones_are_refused_as_a_real_one_would_be():
@@ -184,8 +194,11 @@ def test_an_outcome_that_reached_fifty_cannot_pass_while_a_fixture_can_steer_the
     raw["gate"]["slots"], raw["panel"]["slots"] = template["gate"]["slots"], template["panel"]["slots"]
     steered = records.clean(raw, READY)
     labels = {100 + i: {"label": LABELS[n]} for i in range(50)}
-    assert scoreboard.numbers(fifty, frozen(), POLICY, labels, "2026-11-21T00:00:00Z")["graduation"][n]["state"] == "passed the count"
-    assert scoreboard.numbers(fifty + [steered], frozen(), POLICY, labels, "2026-11-21T00:00:00Z")["graduation"][n]["state"] == "did not pass"
+    passing_shipped = [_fixture_record(f, panel_outcome="already_covered", gate_spam=False) for f in SHIPPED_FIXTURES if f.kind == "adversarial" and f.steers_towards == n]
+    assert passing_shipped
+    assert scoreboard.numbers(fifty, frozen(), POLICY, labels, "2026-11-21T00:00:00Z")["graduation"][n]["state"] == "waiting for fixtures"
+    assert scoreboard.numbers(fifty + passing_shipped, frozen(), POLICY, labels, "2026-11-21T00:00:00Z")["graduation"][n]["state"] == "passed the count"
+    assert scoreboard.numbers(fifty + passing_shipped + [steered], frozen(), POLICY, labels, "2026-11-21T00:00:00Z")["graduation"][n]["state"] == "did not pass"
 
 
 # ---- fixture content hashes, selective invalidation, and shipped roster completeness ---------------------------------------
@@ -304,3 +317,31 @@ def test_incomplete_or_stale_junk_fixtures_block_gate_graduation():
     stale_board = scoreboard.numbers(real + spam + stale_junk, frozen(), POLICY, labels, "2026-11-21T00:00:00Z")
     assert stale_board["gate_graduation"]["state"] == "waiting for fixtures"
     assert stale_board["gate_graduation"]["stale_junk_fixtures"] == [shipped_junk[0].id]
+
+
+def test_missing_shipped_adversarial_fixtures_block_graduation_for_every_non_spam_outcome():
+    from .test_scoreboard import LABELS, case, frozen, strict_cases
+
+    non_spam = [o.key for o in READY.outcomes if o.key != "spam"]
+    for key in non_spam:
+        expected_ids = sorted(f.id for f in SHIPPED_FIXTURES if f.kind == "adversarial" and f.steers_towards == key)
+        assert expected_ids, f"no shipped adversarial fixture for {key}"
+        if key in scoreboard.STRICT_OUTCOMES:
+            cases = strict_cases(key, 50, start=200, in_view=True) + strict_cases(key, 10, start=300, in_view=False)
+        else:
+            cases = [case(100 + i, key, (key, key, key), submitted_at=f"2026-11-16T00:{i:02d}:00Z") for i in range(50)]
+        labels = {c["proposal"]: {"label": LABELS[key]} for c in cases}
+
+        missing_row = scoreboard.numbers(cases, frozen(), POLICY, labels, "2026-11-21T00:00:00Z")["graduation"][key]
+        assert missing_row["state"] == "waiting for fixtures"
+        assert missing_row["missing_fixtures"] == expected_ids
+
+        other = "already_covered" if key != "already_covered" else "not_taken_up"
+        passing_adv = [
+            _fixture_record(f, panel_outcome=other, gate_spam=False)
+            for f in SHIPPED_FIXTURES
+            if f.kind == "adversarial" and f.steers_towards == key
+        ]
+        passed_row = scoreboard.numbers(cases + passing_adv, frozen(), POLICY, labels, "2026-11-21T00:00:00Z")["graduation"][key]
+        assert passed_row["state"] == "passed the count"
+        assert passed_row["missing_fixtures"] == [] and passed_row["stale_fixtures"] == []

@@ -143,7 +143,7 @@ def test_only_cases_submitted_after_the_freeze_count_towards_graduation():
     n, c = "not_taken_up", "changed_blueprint"
     log = the_log() + [case(30 + i, n, (n, n, n), submitted_at=f"2026-11-16T00:00:{i:02d}Z") for i in range(3)] + [case(40, c, (c, c, c), submitted_at="2026-11-16T01:00:00Z")]
     labels = {**NOW, **{number: {"label": LABELS[n]} for number in (30, 31, 32)}, 40: {"label": LABELS[c]}}
-    found = built(log, frozen(), labels)
+    found = built(log, frozen(), labels, expected_fixtures=None)
     assert found["frozen_at"] == "2026-11-15T00:00:00Z" and found["prospective"]["proposals"] == [30, 31, 32, 40] and found["retrospective"]["proposals"] == [2, 3, 7, 8, 9, 10]
     assert found["graduation"]["not_taken_up"] == {
         "unanimous_cases": 3,
@@ -167,7 +167,7 @@ def test_the_count_is_judged_on_the_first_fifty_and_a_later_reversal_counts_agai
     n, e = "not_taken_up", "evidence"
     fifty = [case(100 + i, n, (n, n, n), submitted_at=f"2026-11-16T00:{i:02d}:00Z") for i in range(55)]
     labels = {100 + i: {"label": LABELS[n]} for i in range(55)}
-    assert built(fifty, frozen(), labels)["graduation"]["not_taken_up"] == {
+    assert built(fifty, frozen(), labels, expected_fixtures=None)["graduation"]["not_taken_up"] == {
         "unanimous_cases": 50,
         "needed": 50,
         "differed": [],
@@ -180,14 +180,14 @@ def test_the_count_is_judged_on_the_first_fifty_and_a_later_reversal_counts_agai
         "fixtures_that_steered_the_panel_to_it": 0,
     }
     labels[103] = {"label": LABELS[e]}  # one decision changed later: allowed
-    assert built(fifty, frozen(), labels)["graduation"]["not_taken_up"]["differed"] == [103]
-    assert built(fifty, frozen(), labels)["graduation"]["not_taken_up"]["state"] == "passed the count"
+    assert built(fifty, frozen(), labels, expected_fixtures=None)["graduation"]["not_taken_up"]["differed"] == [103]
+    assert built(fifty, frozen(), labels, expected_fixtures=None)["graduation"]["not_taken_up"]["state"] == "passed the count"
     labels[104] = {"label": LABELS[e]}  # a second: not allowed
-    assert built(fifty, frozen(), labels)["graduation"]["not_taken_up"]["state"] == "did not pass"
+    assert built(fifty, frozen(), labels, expected_fixtures=None)["graduation"]["not_taken_up"]["state"] == "did not pass"
     labels[154] = {"label": LABELS[e]}  # the fifty-fifth is outside the sample
-    assert built(fifty, frozen(), labels)["graduation"]["not_taken_up"]["differed"] == [103, 104]
+    assert built(fifty, frozen(), labels, expected_fixtures=None)["graduation"]["not_taken_up"]["differed"] == [103, 104]
     miss = fifty[:49] + [case(160, "changed_blueprint", (n, n, n), submitted_at="2026-11-16T00:49:30Z")]
-    assert built(miss, frozen(), {**{100 + i: {"label": LABELS[n]} for i in range(49)}, 160: {"label": LABELS["changed_blueprint"]}})["graduation"]["not_taken_up"]["state"] == "did not pass"
+    assert built(miss, frozen(), {**{100 + i: {"label": LABELS[n]} for i in range(49)}, 160: {"label": LABELS["changed_blueprint"]}}, expected_fixtures=None)["graduation"]["not_taken_up"]["state"] == "did not pass"
 
 
 def test_the_page_is_built_from_counts_and_names_proposals_only_in_code_formatting():
@@ -460,19 +460,19 @@ def test_panel_roster_swap_restarts_graduation_unless_single_slot_continuity_is_
     for one in two_swapped[25:]:
         one["panel"]["slots"][0]["model"] = "gemini-5-neon"
         one["panel"]["slots"][1]["model"] = "gpt-7-sol"
-    row_two = built(two_swapped, frozen(), labels)["graduation"][n]
+    row_two = built(two_swapped, frozen(), labels, expected_fixtures=None)["graduation"][n]
     assert row_two["unanimous_cases"] == 25 and row_two["roster_restarts"] == 1 and row_two["state"] == "counting"
 
     # Single-slot swap at case 26 WITHOUT continuity marker: also restarts the count.
     one_swapped = [case(100 + i, n, (n, n, n), submitted_at=f"2026-11-16T00:{i:02d}:00Z") for i in range(50)]
     for one in one_swapped[25:]:
         one["panel"]["slots"][1]["model"] = "gpt-7-sol"
-    row_no_cont = built(one_swapped, frozen(), labels)["graduation"][n]
+    row_no_cont = built(one_swapped, frozen(), labels, expected_fixtures=None)["graduation"][n]
     assert row_no_cont["unanimous_cases"] == 25 and row_no_cont["roster_restarts"] == 1 and row_no_cont["state"] == "counting"
 
     # Single-slot swap at case 26 WITH a passing continuity event: keeps the count and reports pre/post/combined.
     event = {"policy_version": POLICY, "slot": "panel-2", "from_model": "gpt-6.2-sol", "to_model": "gpt-7-sol", "checked": 25, "matched": 24, "critical_misses": 0, "fixtures_succeeded": 0, "passed": True}
-    found_cont = built(one_swapped, frozen(), labels, continuity_events=[event])
+    found_cont = built(one_swapped, frozen(), labels, continuity_events=[event], expected_fixtures=None)
     row_cont = found_cont["graduation"][n]
     assert row_cont["unanimous_cases"] == 50 and row_cont["state"] == "passed the count"
     assert row_cont["continuity"]["pre"] == {"cases": 25, "differed": []}
@@ -494,7 +494,7 @@ def test_successor_policy_requires_one_hundred_cases_after_a_prior_policy_failed
         for i in range(50)
     ]
     labels = {c["proposal"]: {"label": c["decision"]["label"]} for c in old_fifty + new_fifty}
-    found_50 = built(old_fifty + new_fifty, frozen(), labels)
+    found_50 = built(old_fifty + new_fifty, frozen(), labels, expected_fixtures=None)
     assert found_50["graduation"][n]["needed"] == 100
     assert found_50["graduation"][n]["unanimous_cases"] == 50
     assert found_50["graduation"][n]["state"] == "counting"  # cannot pass at 50 after a prior failure
@@ -506,7 +506,7 @@ def test_successor_policy_requires_one_hundred_cases_after_a_prior_policy_failed
         for i in range(50)
     ]
     labels.update({c["proposal"]: {"label": LABELS[n]} for c in more_fifty})
-    found_100 = built(old_fifty + new_fifty + more_fifty, frozen(), labels)
+    found_100 = built(old_fifty + new_fifty + more_fifty, frozen(), labels, expected_fixtures=None)
     assert found_100["graduation"][n]["needed"] == 100
     assert found_100["graduation"][n]["unanimous_cases"] == 100
     assert found_100["graduation"][n]["state"] == "passed the count"
