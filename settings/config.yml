@@ -44,7 +44,7 @@ caps:
   proposals_per_day: 20           # per UTC day. Fixture runs do not count towards this one.
   monthly_per_provider:           # counted from the log, per calendar month in UTC. Fixture runs count.
     calls: 300
-    input_tokens: 15000000
+    input_tokens: 30000000
     output_tokens: 4000000
   runs_before_error: 3            # a model with no answer after this many runs is recorded as an error
 
@@ -108,7 +108,7 @@ gate:
 # Stage B: which outcome will the maintainer record? Three stronger models, all three must agree to be unanimous.
 panel:
   effort: xhigh                   # default depth for the panel; individual slots may override it
-  max_input_tokens: 250000        # by the script's own high estimate; a larger input is recorded as too large, never cut
+  max_input_tokens: 700000        # by the script's own high estimate (chars/3); providers also check exact count_tokens against ~1M windows
   max_output_tokens: 128000       # includes reasoning. On the first real run one model used 44,000, and a cut-off answer is never asked again
   self_consistency_every: 5       # a second call to each model on every fifth proposal
   reasons_kept: 3

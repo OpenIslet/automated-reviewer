@@ -176,6 +176,32 @@ def test_an_input_over_a_models_limit_makes_no_call_and_is_never_cut():
     assert trial.asked() == ["gate-1", "gate-2", "gate-3"]
 
 
+def test_named_manual_run_retries_zero_call_too_large_slots_without_rerunning_gate():
+    small = dataclasses.replace(READY, panel=tuple(dataclasses.replace(s, max_input_tokens=500) for s in READY.panel))
+    trial = Trial(settings=small)
+    trial.run(numbers=[2])
+    assert trial.asked() == ["gate-1", "gate-2", "gate-3"]
+    assert [(s["status"], s["reason"], s["calls"]) for s in trial.logged()[2]["panel"]["slots"]] == [("no_verdict", "too_large", [])] * 3
+
+    # Raising the cap does NOT automatically re-run settled too_large records on an unnamed clock tick.
+    trial.settings = READY
+    trial.forget_asked()
+    auto_summary = trial.review(now="2026-11-20T12:17:00Z")
+    assert 2 not in auto_summary.reviewed
+    assert trial.asked() == ["gate-1", "gate-2", "gate-3", "panel-1", "panel-1", "panel-2", "panel-2", "panel-3", "panel-3"]  # only #10
+
+    # A manual run explicitly naming #2 retries ONLY the zero-call too_large panel slots and preserves gate verdicts.
+    trial.forget_asked()
+    manual_summary = trial.review(numbers=[2], now="2026-11-20T13:17:00Z")
+    assert manual_summary.reviewed == [2]
+    assert trial.asked() == ["panel-1", "panel-2", "panel-3"]
+    pub = trial.publish(now="2026-11-20T13:18:00Z")
+    assert pub.edited == 1 and pub.refused == {}
+    final = trial.logged()[2]
+    assert all(s["status"] == "verdict" and len(s["calls"]) == 1 for s in final["gate"]["slots"])
+    assert all(s["status"] == "verdict" and len(s["calls"]) == 1 for s in final["panel"]["slots"])
+
+
 def test_results_from_a_review_that_fails_part_way_are_still_published():
     trial = Trial(answers={"panel-1": [PANEL, RuntimeError("an unexpected fault here")]})
     summary = trial.review()  # the fault costs that proposal its turn, not the run: see tests/test_faults.py

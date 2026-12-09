@@ -109,6 +109,15 @@ def _nothing_happened(record: dict) -> bool:
     return not any(slot.get("calls") for slot in slots) and all(slot["status"] == "pending" and slot["reason"] in (None, "transient_error") for slot in slots)
 
 
+def _is_local_too_large_slot(slot: dict) -> bool:
+    """True when a slot stopped at the pre-call local token estimate without making any provider call."""
+    return slot.get("status") == "no_verdict" and slot.get("reason") == "too_large" and not slot.get("calls")
+
+
+def _has_local_too_large(record: dict) -> bool:
+    return any(_is_local_too_large_slot(slot) for stage in ("gate", "panel") for slot in record[stage]["slots"])
+
+
 def _only_waiting(record: dict, now: Optional[str]) -> bool:
     """True when all that is missing waits on something a run cannot change: a provider with no key, or this month's limit."""
     reasons = [slot["reason"] for stage in ("gate", "panel") for slot in record[stage]["slots"] if slot["status"] == "pending"]
@@ -192,6 +201,7 @@ def reconcile(
         earlier = known.get(("proposal", number, policy))
         was_left_out_as_own = earlier is not None and ((earlier["exclusion"] or {}).get("reason") == "self_decided" or earlier["stopped"] == "self_decided")
         own_named_again = was_left_out_as_own and named
+        too_large_named_retry = named and earlier is not None and earlier["exclusion"] is None and _has_local_too_large(earlier)
         left_out = (standing.status == "excluded" and standing.reason == "administrative_triage") or (not named and not rules.reconcile_self_decided and (kind == "own" or standing.reason == "self_decided"))
 
         def note_changes() -> bool:
@@ -212,7 +222,7 @@ def reconcile(
             (summary.decisions_recorded if decided_since else summary.labels_updated).append(number)
             return True
 
-        if earlier is not None and earlier["complete"] and not own_named_again:
+        if earlier is not None and earlier["complete"] and not own_named_again and not too_large_named_retry:
             # Reviewed on an earlier run. Only what has changed about the decision or the labels is added.
             if earlier["exclusion"] is not None or not note_changes():
                 summary.already_done += 1
@@ -253,6 +263,12 @@ def reconcile(
 
         fresh = earlier is None or earlier["exclusion"] is not None
         current = records.new_record("proposal", number, policy, now, dry_run) if fresh else copy.deepcopy(earlier)
+        if too_large_named_retry:
+            for stage in ("gate", "panel"):
+                for slot in current[stage]["slots"]:
+                    if _is_local_too_large_slot(slot):
+                        slot["status"] = "pending"
+                        slot["reason"] = None
         current.update(updated_at=now, dry_run=bool(dry_run), self_decided=prepared.standing.self_decided, submitted_at=issue.get("created_at"), stopped=None, labels_seen=seen)
         current["text"] = {"sha256": prepared.panel.proposal_sha256, "confirmed": prepared.submitted.how, "flags": list(prepared.flags)}
         current["context"] = {"commit": prepared.context.commit, "evidence_source": prepared.evidence.source, "checks_included": prepared.checks.text is not None, "index_size": len(prepared.index.numbers)}
@@ -427,6 +443,8 @@ def _would_regress(was: dict, clean: dict) -> Optional[str]:
         new_by_slot = {slot["slot"]: slot for slot in clean[stage]["slots"]}
         for old_slot in was[stage]["slots"]:
             if old_slot["status"] in ("verdict", "no_verdict"):
+                if _is_local_too_large_slot(old_slot):
+                    continue  # pre-call local size cap rejection (zero API calls): retrying is not a verdict regression
                 new_slot = new_by_slot.get(old_slot["slot"])
                 if new_slot is None:
                     return "would_drop_verdicts"
