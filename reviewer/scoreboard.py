@@ -734,11 +734,18 @@ def _group_text(title: str, note: str, group: dict, settings, full: bool) -> Lis
     if not full:
         return lines
     for slot, row in sorted(group["panel_models"].items()):
-        lines += [f"**`{row['model'] or slot}`, outcome by outcome**", "", "| Outcome | Times predicted | Right when predicted | Times recorded | Found when recorded |", "|---|---|---|---|---|"]
+        lines += [
+            f"**`{row['model'] or slot}`, outcome by outcome**",
+            "",
+            "Figures measure agreement with the maintainer's recorded decision (which may have been made after reading the prediction), not independent scientific accuracy.",
+            "",
+            "| Outcome | Times predicted | Maintainer agreed when predicted | Times recorded | Model predicted when recorded |",
+            "|---|---|---|---|---|",
+        ]
         for key, cell in row["per_outcome"].items():
             lines.append(f"| {name(key)} | {cell['predicted']} | {_pct(cell['precision'])} | {cell['recorded']} | {_pct(cell['recall'])} |")
-        bins = ", ".join(f"{int(low * 100)} to {min(100, int(high * 100))}%: {right} of {count} right" for (low, high), (count, right) in zip(BINS, row["calibration"]) if count)
-        lines += ["", f"Stated confidence against results: {bins or 'no verdicts yet'}.", f"Naming the earlier proposal for \"{name('already_covered')}\": right in {row['covered_right']} of {row['covered_named']}.",
+        bins = ", ".join(f"{int(low * 100)} to {min(100, int(high * 100))}%: {right} of {count} agreed" for (low, high), (count, right) in zip(BINS, row["calibration"]) if count)
+        lines += ["", f"Stated confidence against maintainer agreement: {bins or 'no verdicts yet'}.", f"Naming the earlier proposal for \"{name('already_covered')}\": matched in {row['covered_right']} of {row['covered_named']}.",
                   f"When the proposal's drafting AI came from the same lab: {row['same_lab'][1]} of {row['same_lab'][0]} agreed. From another lab: {row['other_lab'][1]} of {row['other_lab'][0]}.", ""]
     blind = "; ".join(f"{verdict}: " + ", ".join(f"{name(k)} {v}" for k, v in sorted(counts.items(), key=lambda kv: str(kv[0]))) for verdict, counts in group["blind_review"].items())
     lines += [f"The contributors' own blind reviews, by the outcome recorded: {blind}.", ""]

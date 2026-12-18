@@ -90,6 +90,21 @@ def test_a_row_with_an_unknown_mark_or_no_detail_is_left_out():
     assert (result.rows_kept, result.rows_left_out) == (1, 2) and result.text.endswith("- passed: Idea Graveyard. Kept.")
 
 
+def test_both_legacy_and_plain_english_check_row_names_are_included():
+    legacy = read([checks_comment(other_rows=[
+        ("✅", "Quotes match their papers", "Matched."),
+        ("✅", "Not already known", "No overlap."),
+    ])])
+    renamed = read([checks_comment(other_rows=[
+        ("✅", "Quote check against the OpenIslet library", "Matched."),
+        ("✅", "Possible overlap with other OpenIslet work", "No overlap."),
+    ])])
+    assert (legacy.why, legacy.rows_kept) == ("included", 2)
+    assert (renamed.why, renamed.rows_kept) == ("included", 2)
+    assert "Quote check against the OpenIslet library" in renamed.text
+    assert "Possible overlap with other OpenIslet work" in renamed.text
+
+
 def test_the_settings_cannot_add_a_row_about_the_review_the_ai_tools_or_personal_details(tmp_path):
     for row in ("The review is about the same claim", "AI tools named", "Links and personal details", "The review recommends submitting"):
         def add(config, row=row):

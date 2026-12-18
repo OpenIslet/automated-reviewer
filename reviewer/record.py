@@ -380,11 +380,17 @@ def render(record: dict, settings) -> str:
     else:
         if record["stopped"]:
             lines += [f"The review was stopped part-way: {EXCLUSION_WORDS[record['stopped']]}. The answers already given are kept.", ""]
-        lines += ["| Stage | Model | Verdict | Confidence |", "|---|---|---|---|"]
+        lines += [
+            "Scores are on a 0 to 1 scale. For the Gate, the number is the estimated chance of spam (lower supports `not spam`). For the Panel, it is the model's confidence in its predicted maintainer outcome.",
+            "",
+            "| Stage | Model | Verdict | Estimated chance of spam / Confidence in predicted decision |",
+            "|---|---|---|---|",
+        ]
         for stage, label in (("gate", "Gate"), ("panel", "Panel")):
             for slot in record[stage]["slots"]:
                 verdict, confidence = _cell(slot, stage, settings, bool(record["stopped"]))
-                lines.append(f"| {label} | `{slot['model'] or slot['slot']}` | {verdict} | {confidence} |")
+                metric = f"{confidence} (spam prob.)" if stage == "gate" and confidence else (f"{confidence} (confidence)" if confidence else "")
+                lines.append(f"| {label} | `{slot['model'] or slot['slot']}` | {verdict} | {metric} |")
                 if slot["status"] == "verdict":
                     said = slot["verdict"]["reasons"] if stage == "panel" else ([slot["verdict"]["reason"]] if slot["verdict"]["reason"] else [])
                     reasons += [f"{slot['slot']}: {_shown(reason)}" for reason in said]

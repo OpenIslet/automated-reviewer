@@ -80,8 +80,10 @@ checks_comment:
     - Says which design it changes
     - Papers are cited by PubMed ID
     - Quotes match their papers
+    - Quote check against the OpenIslet library
     - Idea Graveyard
     - Not already known
+    - Possible overlap with other OpenIslet work
     - Written against the current version
 
 # Stage A: is this a good-faith proposal? Three small models, one from each provider, each answering in text with a
