@@ -216,7 +216,7 @@ def test_the_page_stays_under_its_limit_however_long_the_lists_get():
 
 def test_the_scoreboard_job_writes_the_body_and_one_comment_per_retired_version_once():
     trial = Trial()
-    trial.run()
+    trial.run(numbers=[2, 10])
     log = [case(21, "evidence", ("evidence",) * 3, policy=OLD_POLICY), case(22, "evidence", ("later",) * 3, policy=OLD_POLICY)]
     for old in log:
         trial.fake.add_home_comment(LOG, records.render(old, READY))
@@ -224,6 +224,7 @@ def test_the_scoreboard_job_writes_the_body_and_one_comment_per_retired_version_
     writes = len(trial.fake.writes())
     found = publish_scoreboard(READY, PROMPTS, trial.world.source(), trial.home, "2026-11-21T00:00:00Z")
     assert found["coverage"]["reviewed"] == 2 and found["retired_versions"] == [OLD_POLICY]
+    assert "Historical reviews are opt-in" in trial.home.issue(BOARD)["body"]
     assert trial.home.issue(BOARD)["body"].startswith("**Automated reviewer scoreboard, shadow mode.") and "Decided proposals today: 2." in trial.home.issue(BOARD)["body"]
     retired = [c for c in trial.home.comments(BOARD) if c["user"] == RECORD_AUTHOR]
     assert len(retired) == 1 and retired[0]["body"].startswith(scoreboard.RETIRED_MARK.format(policy=OLD_POLICY)) and "Retrospective: 2 cases. All three panel models agreed in 2, and matched the maintainer in 1 of those." in retired[0]["body"]

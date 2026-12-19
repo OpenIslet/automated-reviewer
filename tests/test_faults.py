@@ -36,10 +36,19 @@ def quick_look(trial, now, numbers=None):
     return pending_work(trial.settings, PROMPTS, trial.world.source(), trial.home.comments(LOG), ON, now, numbers)
 
 
+def two_undecided():
+    """Use the sample proposals before either received its decision, so retries run automatically."""
+    world = World()
+    for number in (2, 10):
+        at = world.fake.issues[number]["created_at"]
+        world.add(proposal(number, at), bot_events(at))
+    return world
+
+
 # ---- a provider turns a request down -------------------------------------------------------------------------------------
 
 def test_a_request_a_provider_will_not_accept_does_not_hold_up_the_next_proposal():
-    trial = Trial(answers={"panel-2": [ProviderError("openai", 400, "invalid_request_error")]})
+    trial = Trial(world=two_undecided(), answers={"panel-2": [ProviderError("openai", 400, "invalid_request_error")]})
     summary = trial.run()
     assert summary.reviewed == [2, 10] and summary.left_for_later == {}
     slot = by_slot(trial.logged()[2], "panel")["panel-2"]
@@ -57,7 +66,7 @@ def test_a_refused_key_or_no_credit_stops_the_run_and_keeps_what_was_done(fault)
     slot = {"anthropic": "panel-3", "google": "panel-1", "openai": "panel-2"}[fault.provider]
     trial = Trial(answers={slot: [PANEL, fault]})  # the first answer is for proposal 2; the fault comes at proposal 10
     with pytest.raises(ProviderError):
-        trial.review()
+        trial.review(numbers=[2, 10])
     assert [r["proposal"] for r in trial.results] == [2, 10] and trial.results[0]["complete"] is True
     assert all(s["status"] == "verdict" and s["calls"] for s in trial.results[1]["gate"]["slots"])  # what was paid for is kept
     held = by_slot(trial.results[1], "panel")[slot]
@@ -79,7 +88,7 @@ def test_a_real_run_waits_a_little_before_trying_again_and_a_dry_run_does_not(mo
 # ---- faults that are nobody's answer -------------------------------------------------------------------------------------
 
 def test_a_fault_in_one_proposal_leaves_that_one_for_later_and_the_run_goes_on():
-    trial = Trial(answers={"panel-1": [RuntimeError("a fault nobody planned for")]})
+    trial = Trial(world=two_undecided(), answers={"panel-1": [RuntimeError("a fault nobody planned for")]})
     summary = trial.review()
     assert summary.reviewed == [10] and summary.left_for_later == {2: "internal_error:RuntimeError"}
     assert [r["proposal"] for r in trial.results] == [2, 10] and trial.results[1]["complete"] is True
@@ -101,7 +110,7 @@ def test_results_survive_a_run_that_is_killed_part_way():
     trial.adapters["openai"] = Killed("openai")
     saved = []
     with pytest.raises(KeyboardInterrupt):
-        trial.review(checkpoint=lambda: saved.append(len(trial.results)))
+        trial.review(numbers=[2], checkpoint=lambda: saved.append(len(trial.results)))
     assert [r["proposal"] for r in trial.results] == [2] and by_slot(trial.results[0], "panel")["panel-1"]["status"] == "verdict"
     assert trial.publish().posted == 1 and calls_in(trial.logged()[2]) == 4  # three gate calls and one panel call are in the log
 
@@ -109,7 +118,7 @@ def test_results_survive_a_run_that_is_killed_part_way():
 def test_the_results_are_handed_over_for_saving_after_each_proposal():
     trial = Trial(world=with_a_new_proposal())
     saved = []
-    trial.review(checkpoint=lambda: saved.append([r["proposal"] for r in trial.results]))
+    trial.review(numbers=[2, 10, 12], checkpoint=lambda: saved.append([r["proposal"] for r in trial.results]))
     assert saved == [[12], [12, 2], [12, 2, 10]]
 
 
@@ -203,7 +212,7 @@ def test_a_label_from_an_account_that_may_not_decide_is_noted_once_and_is_not_wo
     record = trial.logged()[12]
     assert summary.labels_updated == [12] and record["decision"] is None and "decision_label_from_other_account_ignored" in record["text"]["flags"]
     assert quick_look(trial, "2026-11-21T07:00:00Z") == 0  # the quick look and the run agree: there is nothing more to do
-    assert trial.run(now="2026-11-21T12:17:00Z").already_done == 3
+    assert trial.run(now="2026-11-21T12:17:00Z").already_done == 1
 
 
 # ---- when the verdict was posted -----------------------------------------------------------------------------------------
@@ -267,7 +276,7 @@ def test_a_review_that_had_begun_is_stopped_not_erased_when_the_proposal_is_then
 
 def test_one_comment_github_will_not_take_does_not_stop_the_rest_being_written():
     trial = Trial()
-    trial.run()
+    trial.run(numbers=[2, 10])
     first, _second = [comment["id"] for comment in trial.home.comments(LOG)]
     changed = [dict(record, updated_at="2026-11-21T00:00:00Z") for record in trial.results]
     trial.fake.fail[f"/issues/comments/{first}"] = 502
@@ -280,15 +289,15 @@ def test_one_comment_github_will_not_take_does_not_stop_the_rest_being_written()
 
 def test_a_limit_stops_reviews_and_not_the_recording_of_decisions():
     trial = Trial(world=with_a_new_proposal(), settings=with_caps(proposals_per_run=1))
-    first = trial.run(now="2026-11-20T06:17:00Z")
+    first = trial.run(numbers=[2, 10, 12], now="2026-11-20T06:17:00Z")
     assert first.reviewed == [12] and first.left_for_later == {2: "per_run_limit", 10: "per_run_limit"}  # the undecided one comes first
     decide(trial.world, 12, "outcome:evidence", "2026-11-20T09:00:00Z")
-    second = trial.run(now="2026-11-20T12:17:00Z")
+    second = trial.run(numbers=[2, 10, 12], now="2026-11-20T12:17:00Z")
     assert second.reviewed == [2] and second.stopped_by == "per_run_limit" and second.decisions_recorded == [12]
 
 
 def test_the_quick_look_counts_only_what_a_run_would_act_on():
-    world = World()
+    world = two_undecided()
     world.add(issue(number=13, author=DECIDER, body=issue_text(login=DECIDER, maintainer=True), created_at="2026-11-12T01:00:00Z"))
     trial = Trial(world=world, settings=with_caps(monthly_calls=3))
     trial.run(now="2026-11-20T06:17:00Z")
@@ -301,7 +310,7 @@ def test_the_quick_look_counts_only_what_a_run_would_act_on():
 
 
 def test_a_provider_with_no_key_does_not_make_work_every_hour():
-    trial = Trial()
+    trial = Trial(world=two_undecided())
     google = trial.adapters.pop("google")
     trial.run()
     assert all(not record["complete"] for record in trial.logged().values()) and by_slot(trial.logged()[2], "panel")["panel-1"]["reason"] == "no_adapter"
@@ -337,7 +346,7 @@ def test_when_a_new_log_issue_is_started_the_old_ones_records_are_still_read():
     decide(trial.world, 12, "outcome:evidence", "2026-11-21T00:00:00Z")
     trial.forget_asked()
     results = []
-    summary = reconcile(moved, PROMPTS, trial.world.source(), read_log(trial.home, moved), trial.adapters, ON, "2026-11-21T06:17:00Z", results)
+    summary = reconcile(moved, PROMPTS, trial.world.source(), read_log(trial.home, moved), trial.adapters, ON, "2026-11-21T06:17:00Z", results, numbers=[2, 10, 12, 14])
     assert summary.reviewed == [14, 10] and summary.already_done == 1 and summary.decisions_recorded == [12]  # 2 is not reviewed a second time
     written = publish(results, moved, trial.home, "2026-11-21T06:30:00Z")
     assert (written.posted, written.edited) == (2, 1)
@@ -382,17 +391,32 @@ def entry_with(tmp_path, monkeypatch):
 def test_the_commands_work_end_to_end_as_they_would_with_keys(entry_with):
     trial, go, said, tmp = entry_with
     out_file, board_file, flag = tmp / "results.json", tmp / "scoreboard.json", tmp / "output.txt"
-    assert go("pending", env=dict(ON, GITHUB_OUTPUT=str(flag))) == 0 and said[-1] == "Proposals with something to do: 3." and flag.read_text() == "work=true\n"
+    assert go("pending", env=dict(ON, GITHUB_OUTPUT=str(flag))) == 0 and said[-1] == "Proposals with something to do: 1." and flag.read_text() == "work=true\n"
     assert go("review", "--out", str(out_file)) == 0
     assert said[-3] == f"Models asked: anthropic, google, openai. Policy version {POLICY[:12]}."
-    assert said[-2] == "Reviewed: [12, 2, 10]. Left out: []. Decisions recorded: []. Labels updated: []. Already done: 0."
+    assert said[-2] == "Reviewed: [12]. Left out: []. Decisions recorded: []. Labels updated: []. Already done: 0."
     saved = json.loads(out_file.read_text())
-    assert [record["proposal"] for record in saved] == [12, 2, 10] and not any(record["dry_run"] for record in saved)
+    assert [record["proposal"] for record in saved] == [12] and not any(record["dry_run"] for record in saved)
     assert trial.fake.writes() == []  # the review wrote nothing to GitHub
-    assert go("publish", "--in", str(out_file)) == 0 and said[-1] == "Posted: 3. Edited: 0. Refused: {}. Not written, because GitHub would not take them: 0."
-    assert go("scoreboard", "--out", str(board_file)) == 0 and json.loads(board_file.read_text())["coverage"]["reviewed"] == 3
+    assert go("publish", "--in", str(out_file)) == 0 and said[-1] == "Posted: 1. Edited: 0. Refused: {}. Not written, because GitHub would not take them: 0."
+    assert go("scoreboard", "--out", str(board_file)) == 0 and json.loads(board_file.read_text())["coverage"]["reviewed"] == 1
     assert go("pending") == 0 and said[-1] == "Proposals with something to do: 0."
     assert go("pending", env=dict(ON, REVIEWER_NUMBERS="12")) == 0 and said[-1] == "Proposals with something to do: 1."
+
+    # A manual run with blank numbers and lifted caps still leaves both historical proposals alone.
+    trial.forget_asked()
+    blank = dict(ON, REVIEWER_MODE="reconcile", REVIEWER_NUMBERS="  ", REVIEWER_OVERRIDE_CAPS="true")
+    assert go("pending", env=blank) == 0 and said[-1] == "Proposals with something to do: 0."
+    assert go("review", "--out", str(out_file), env=blank) == 0
+    assert json.loads(out_file.read_text()) == [] and trial.asked() == []
+
+    # Authorise just one of them. The other remains untouched.
+    named = dict(ON, REVIEWER_MODE="reconcile", REVIEWER_NUMBERS="2")
+    assert go("pending", env=named) == 0 and said[-1] == "Proposals with something to do: 1."
+    assert go("review", "--out", str(out_file), env=named) == 0
+    assert [r["proposal"] for r in json.loads(out_file.read_text())] == [2]
+    assert go("publish", "--in", str(out_file)) == 0 and sorted(trial.logged()) == [2, 12]
+    assert go("pending") == 0 and said[-1] == "Proposals with something to do: 0."
 
 
 def test_with_the_switch_off_no_command_reads_asks_or_writes(entry_with):
@@ -411,7 +435,7 @@ def test_the_run_is_marked_as_failed_when_a_provider_turned_a_request_down_and_t
     trial.adapters["openai"].answers["panel-2"] = [ProviderError("openai", 400, "invalid_request_error")]
     assert go("review", "--out", str(tmp / "one.json")) == 1
     assert said[-1] == "A provider turned down 1 request(s). Each is asked again on later runs before it is recorded as an error for that model."
-    assert len(json.loads((tmp / "one.json").read_text())) == 3
+    assert len(json.loads((tmp / "one.json").read_text())) == 1
     trial.adapters["anthropic"].answers["gate-1"] = [ProviderError("anthropic", 401, "authentication_error")]
     assert go("review", "--out", str(tmp / "two.json")) == 1
     assert said[-1] == "Stopped: a provider turned the request down (anthropic: status 401, authentication_error). This needs a person: a key, a permission, credit or the model's name."
@@ -448,7 +472,7 @@ def test_the_maintainers_own_proposal_begun_by_name_is_stopped_on_the_clock_and_
     assert calls_in(trial.logged()[13]) == 5 and trial.logged()[13]["complete"] is False
     trial.forget_asked()
     on_the_clock = trial.run(now="2026-11-20T07:17:00Z", numbers=None)
-    assert on_the_clock.excluded == [13] and on_the_clock.reviewed == [2, 10]  # it is not carried on without being named
+    assert on_the_clock.excluded == [13] and on_the_clock.reviewed == [] and trial.asked() == []  # it is not carried on without being named
     record = trial.logged()[13]
     assert (record["stopped"], record["complete"], calls_in(record)) == ("self_decided", True, 5)
     trial.forget_asked()
@@ -477,7 +501,7 @@ def test_a_request_turned_down_is_asked_again_on_later_runs_before_it_becomes_an
     slot = by_slot(trial.logged()[2], "panel")["panel-2"]
     assert (slot["status"], slot["reason"], slot["error_code"], slot["runs"]) == ("pending", "rejected", "400:invalid_request_error", 2)
     assert "| Panel | `gpt-6.2-sol` | turned down by the provider (`400:invalid_request_error`), to be asked again |  |" in log_comment(trial, 2)["body"]
-    assert _only_waiting(trial.logged()[2], "2026-11-20T07:40:00Z") is False  # it is work for the next run on the clock
+    assert _only_waiting(trial.logged()[2], "2026-11-20T07:40:00Z") is False  # the next named run can retry it
     trial.run(now="2026-11-20T08:17:00Z", numbers=[2])
     slot = by_slot(trial.logged()[2], "panel")["panel-2"]
     assert (slot["status"], slot["reason"], slot["error_code"], slot["runs"]) == ("no_verdict", "error", "400:invalid_request_error", 3)
@@ -497,7 +521,7 @@ def test_a_fault_put_right_between_runs_leaves_no_trace_but_the_calls():
 def test_the_same_model_turning_down_two_proposals_in_one_run_stops_the_run():
     trial = Trial(answers={"panel-2": [ProviderError("openai", 400, "invalid_request_error"), ProviderError("openai", 400, "invalid_request_error")]})
     with pytest.raises(ProviderError) as stopped:
-        trial.review()
+        trial.review(numbers=[2, 10])
     assert stopped.value.repeated is True and stopped.value.stops_the_run is False  # it is the repeat that stops the run
     assert [r["proposal"] for r in trial.results] == [2, 10]
     for record in trial.results:
@@ -506,7 +530,7 @@ def test_the_same_model_turning_down_two_proposals_in_one_run_stops_the_run():
     assert by_slot(trial.results[0], "panel")["panel-3"]["status"] == "verdict" and "panel-3" not in by_slot(trial.results[1], "panel")  # the run stopped there
     # A different model turning one down each is not a repeat.
     other = Trial(answers={"panel-2": [ProviderError("openai", 400, "x")], "panel-1": [PANEL, ProviderError("google", 400, "x")]})
-    assert other.review().reviewed == [2, 10]
+    assert other.review(numbers=[2, 10]).reviewed == [2, 10]
 
 
 @pytest.mark.parametrize(
@@ -522,7 +546,7 @@ def test_set_up_faults_that_arrive_looking_like_a_bad_request_stop_the_run_and_r
     slot = {"anthropic": "panel-3", "google": "panel-1", "openai": "panel-2"}[fault.provider]
     trial = Trial(answers={slot: [fault]})
     with pytest.raises(ProviderError):
-        trial.review()
+        trial.review(numbers=[2])
     held = by_slot(trial.results[0], "panel")[slot]
     assert fault.stops_the_run and (held["status"], held["reason"], held["calls"], held["runs"]) == ("pending", None, [], 0)
 
@@ -530,7 +554,7 @@ def test_set_up_faults_that_arrive_looking_like_a_bad_request_stop_the_run_and_r
 def test_a_run_that_reached_no_model_posts_nothing():
     refused_key = Trial(answers={"gate-1": [ProviderError("anthropic", 401, "authentication_error")]})
     with pytest.raises(ProviderError):
-        refused_key.review()
+        refused_key.review(numbers=[2])
     assert refused_key.results == [] and refused_key.publish().posted == 0  # no comment that says only "waiting"
     all_down = Trial(answers={slot.slot: [Transient()] * 3 for slot in READY.slots})
     summary = all_down.review(numbers=[2])
@@ -552,7 +576,7 @@ def test_the_kind_of_an_unexpected_fault_is_kept_and_its_words_are_not(entry_wit
 def test_the_run_says_so_when_it_stopped_because_one_model_turned_down_two_proposals(entry_with):
     trial, go, said, tmp = entry_with
     trial.adapters["openai"].answers["panel-2"] = [ProviderError("openai", 400, "invalid_request_error") for _ in range(2)]
-    assert go("review", "--out", str(tmp / "one.json")) == 1
+    assert go("review", "--out", str(tmp / "one.json"), env=dict(ON, REVIEWER_NUMBERS="2,10")) == 1
     assert said[-1] == "Stopped: the same model turned down two proposals in one run (openai: status 400, invalid_request_error). That points to the set-up and not to a proposal, so it needs a person."
     assert len(json.loads((tmp / "one.json").read_text())) == 2  # both are saved, each with its calls
 
@@ -567,10 +591,11 @@ def test_a_second_opinion_still_to_come_does_not_make_a_posted_verdict_look_unpo
     assert record["posted_at"] == "2026-11-20T06:30:00Z" and record["first_verdict_posted_at"] == "2026-11-20T06:30:00Z"
     found = publish_scoreboard(trial.settings, PROMPTS, trial.world.source(), trial.home, "2026-11-20T06:40:00Z")
     assert [(w["proposal"], w["panel"]) for w in found["coverage"]["waiting_for_a_decision"]] == [(15, "not_taken_up")]  # the maintainer can read it
-    assert quick_look(trial, "2026-11-20T08:50:00Z") == 2  # 2 and 10 have no record yet; 15 only waits for next month
+    assert quick_look(trial, "2026-11-20T08:50:00Z") == 0  # 2 and 10 require opt-in, 15 waits for next month
     decide(trial.world, 15, "outcome:not-taken-up", "2026-11-20T09:00:00Z")
-    assert quick_look(trial, "2026-11-20T09:10:00Z") == 3  # the decision is work, though the record still waits for next month
-    trial.run(now="2026-11-20T09:17:00Z", numbers=[15])
+    assert quick_look(trial, "2026-11-20T09:10:00Z") == 1  # the decision is work, though the record still waits for next month
+    trial.run(now="2026-11-20T09:17:00Z")
+    assert quick_look(trial, "2026-12-01T06:00:00Z") == 0  # a new month cannot restart a decided review
     trial.run(now="2026-12-01T06:17:00Z", numbers=[15])  # the second opinions arrive, long after the decision
     record = trial.logged()[15]
     assert record["complete"] is True and record["reviewed_before_decision"] is True and records.decision_timing(record) == "after_the_verdict"
@@ -604,7 +629,7 @@ def test_only_the_publish_job_says_when_any_answer_was_first_posted():
 
 def test_a_comment_written_twice_is_counted_once():
     trial = Trial(world=with_a_new_proposal())
-    trial.run(now="2026-11-20T06:17:00Z")
+    trial.run(numbers=[2, 10, 12], now="2026-11-20T06:17:00Z")
     first = log_comment(trial, 12)
     decide(trial.world, 12, "outcome:not-taken-up", "2026-11-21T00:00:00Z")
     trial.review(now="2026-11-21T06:17:00Z")
@@ -660,7 +685,7 @@ def test_a_decision_read_before_the_maintainer_corrected_a_slip_is_replaced_by_t
     assert "decision_label_corrected_at_once" in record["text"]["flags"] and "later_decision_round" not in record["text"]["flags"]
     found = scoreboard.numbers(list(trial.logged().values()), READY, POLICY, {}, "2026-11-22T00:00:00Z")
     assert found["reported_apart"]["decided_more_than_once"]["proposals"] == [] and 12 in found["retrospective"]["proposals"]
-    assert trial.run(now="2026-11-21T08:17:00Z").already_done == 3
+    assert trial.run(now="2026-11-21T08:17:00Z").already_done == 1
 
 
 def test_a_decision_on_a_record_that_is_still_waiting_is_recorded_even_when_a_limit_holds_the_review_back():

@@ -22,12 +22,12 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "reconcile: review what is outstanding, then rebuild the scoreboard. fixtures: run the made-up test submissions. scoreboard: rebuild it only."
+        description: "Choose reconcile for new work or named proposals, fixtures for test submissions, or scoreboard for a refresh without reviews."
         type: choice
         options: [reconcile, fixtures, scoreboard]
         default: reconcile
       numbers:
-        description: "Proposal numbers, to narrow a reconcile run (they can never widen it; fixture mode ignores them)"
+        description: "Leave blank for new work. To opt in to historical reviews, enter only the proposal numbers to review (e.g. 59,60) in reconcile mode."
         type: string
         required: false
       override_caps:

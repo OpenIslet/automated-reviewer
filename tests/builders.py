@@ -130,6 +130,7 @@ def labelled(label, actor="maintainer", at="2026-11-10T00:00:00Z"):
 def issue(number=20, author="openislet-submissions[bot]", body=None, pull_request=False, created_at="2026-11-09T12:00:00Z", title="[IIP] A made-up proposal"):
     data = {
         "number": number,
+        "state": "open",
         "user": {"login": author, "type": "Bot" if author.endswith("[bot]") else "User"},
         "body": with_marker(issue_text()) if body is None else body,
         "title": title,

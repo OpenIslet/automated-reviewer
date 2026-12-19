@@ -1,14 +1,14 @@
 """The two jobs.
 
-`reconcile` is the review job: find every submitted proposal that has no complete result for the current policy
-version and review them up to the limits, undecided ones first. It does not wait for the maintainer's decision. When
+`reconcile` reviews new submissions and retries incomplete first reviews up to the limits. Historical reviews
+require an explicit list of proposal numbers. It does not wait for the maintainer's decision. When
 a decision comes later, the same job adds it to the record, without asking any model again. It reads GitHub and calls
 models. It writes nothing to GitHub: its results go into a list that the caller saves to a file as the run goes.
 
 `publish` is the other job: it holds no provider key, treats the results file as untrusted, and writes each record to
 the log in the home repository. Nothing is ever written to the source repository.
 
-A missed or failed run is harmless, because the next one picks up everything outstanding. A fault in one proposal
+The next run picks up outstanding new submissions. A fault in one proposal
 leaves that proposal for a later run and does not stop the others. Only a fault that a person has to fix, such as a
 provider refusing the key, stops a run.
 """
@@ -128,17 +128,39 @@ def _only_waiting(record: dict, now: Optional[str]) -> bool:
     return all(reason == "no_adapter" or (same_month and str(reason or "").startswith("monthly_")) for reason in reasons)
 
 
-def pending_work(settings, prompts, source, log_comments: List[dict], env, now: Optional[str] = None, numbers: Optional[List[int]] = None) -> int:
-    """How many proposals a run would have something to do for. Cheap: one list of issues, no model, no events.
+def _proposal_history(trusted, policy):
+    """Keep current records for updates and remember every proposal seen under another policy."""
+    current, previous = {}, set()
+    for _, record in trusted:
+        if record["kind"] != "proposal" or record["dry_run"]:
+            continue
+        if record["policy_version"] == policy:
+            current[record["proposal"]] = record
+        else:
+            previous.add(record["proposal"])
+    return current, previous
 
-    It counts what `reconcile` would act on and nothing else: a proposal with no record, one whose record is not
-    complete (unless all it waits for is a provider key or next month), and one whose decision or closure labels are
-    not the ones its record last saw. A manual run that names a proposal always has work for it.
+
+def _needs_opt_in(issue, earlier, previous, source, rules, events=None):
+    """An open first review can retry. A policy change or reopening never queues a re-review."""
+    if issue.get("state") != "open" or issue["number"] in previous or (earlier and earlier["decision"]):
+        return True
+    # Only unresolved candidates need an event lookup in the quick check. A decision can stand
+    # after label removal, and an unauthorised label must not suppress a real submission.
+    if events is None:
+        events = source.events(issue["number"])
+    return any(e.get("event") in ("closed", "reopened") for e in events) or standing_of(issue, events, rules).status != "undecided"
+
+
+def pending_work(settings, prompts, source, log_comments: List[dict], env, now: Optional[str] = None, numbers: Optional[List[int]] = None) -> int:
+    """Count work without asking a model. Historical reviews require explicit numbers.
+
+    Current records can still receive decision and label updates without a new review.
     """
     if not caps.enabled(env):
         return 0
     policy = identity.policy_version(settings, prompts)
-    known = {records.key(r): r for _, r in records.trusted_records(log_comments, settings)}
+    current, previous = _proposal_history(records.trusted_records(log_comments, settings), policy)
     rules = settings.rules()
     count = 0
     for issue in source.list_issues():
@@ -147,13 +169,11 @@ def pending_work(settings, prompts, source, log_comments: List[dict], env, now: 
         if numbers is not None:
             count += issue["number"] in numbers
             continue
-        earlier = known.get(("proposal", issue["number"], policy))
-        if earlier is None:
-            count += 1
-        elif earlier["exclusion"] is None and carried_labels(issue, settings) != earlier["labels_seen"]:
+        earlier = current.get(issue["number"])
+        if earlier and earlier["exclusion"] is None and carried_labels(issue, settings) != earlier["labels_seen"]:
             count += 1  # a decision, or another change to its labels, to record
-        elif not earlier["complete"]:
-            count += not _only_waiting(earlier, now)
+        elif earlier is None or (not earlier["complete"] and not _only_waiting(earlier, now)):
+            count += not _needs_opt_in(issue, earlier, previous, source, rules)
     return count
 
 
@@ -186,7 +206,7 @@ def reconcile(
         summary.status = "unsafe_issue_template"  # a decision label could be applied by anyone: stop before reading any
         return summary
     trusted = records.trusted_records(log_comments, settings)
-    known = {records.key(r): r for _, r in trusted}
+    current_records, previous = _proposal_history(trusted, policy)
     usage = caps.usage_from([r for _, r in trusted], now)
     limits = caps.Limits(settings.caps, override_caps)
     rules = settings.rules()
@@ -198,7 +218,7 @@ def reconcile(
         kind = proposal_kind(issue, rules, settings.submission_bot)
         standing = standing_of(issue, events, rules, named)
         seen = carried_labels(issue, settings)
-        earlier = known.get(("proposal", number, policy))
+        earlier = current_records.get(number)
         was_left_out_as_own = earlier is not None and ((earlier["exclusion"] or {}).get("reason") == "self_decided" or earlier["stopped"] == "self_decided")
         own_named_again = was_left_out_as_own and named
         too_large_named_retry = named and earlier is not None and earlier["exclusion"] is None and _has_local_too_large(earlier)
@@ -227,6 +247,17 @@ def reconcile(
             if earlier["exclusion"] is not None or not note_changes():
                 summary.already_done += 1
             return
+
+        # A new submission can start a batch that also sees the entire archive. Enforce
+        # the same rule here even if the quick check was skipped or the caps were lifted.
+        if not named and _needs_opt_in(issue, earlier, previous, source, rules, events):
+            if earlier is None:
+                return
+            if not left_out:
+                if earlier["exclusion"] is None:
+                    note_changes()
+                return
+            # Preserve the normal no-call stop for a partial review set aside since it began.
 
         if not left_out:
             blocked = limits.may_start_proposal(usage)
@@ -286,7 +317,7 @@ def reconcile(
                 if current["first_reviewed_at"] is None:
                     current["first_reviewed_at"] = now
                     usage.proposals_today += 1
-            if prepared.standing.label:  # already decided when it was reviewed, as the whole back catalogue is
+            if prepared.standing.label:  # explicitly requested retrospective review
                 _record_decision(current, issue, prepared.standing, comments, rows, settings, prepared.submitted)
             records.finish(current, settings)
             nothing_happened = fresh and _nothing_happened(current)
@@ -302,7 +333,7 @@ def reconcile(
         number = issue["number"]
         named = numbers is not None and number in numbers
         if numbers is not None and not named:
-            continue  # numbers given to a manual run only ever narrow the set
+            continue  # a named run only acts on the requested proposals
         try:
             one(issue, events, named)
         except ProviderError:

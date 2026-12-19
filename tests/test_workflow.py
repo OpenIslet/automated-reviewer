@@ -41,6 +41,15 @@ def test_no_permission_unless_a_job_asks_and_each_job_asks_for_the_least():
     assert JOBS["publish"]["permissions"] == {"contents": "read", "issues": "write"}
 
 
+def test_historical_selection_only_comes_from_the_manual_input_in_both_jobs():
+    numbers = TRIGGERS["workflow_dispatch"]["inputs"]["numbers"]
+    assert not numbers["required"] and not numbers.get("default")
+    assert "historical" in numbers["description"]
+    for job in ("find", "review"):
+        values = [s["env"]["REVIEWER_NUMBERS"] for s in steps(job) if "REVIEWER_NUMBERS" in s.get("env", {})]
+        assert values == ["${{ inputs.numbers }}"]
+
+
 def test_only_the_review_job_uses_the_environment_and_only_its_review_step_may_hold_a_key():
     assert JOBS["review"]["environment"] == "automated-reviewer" and "environment" not in JOBS["publish"]
     for job in JOBS:

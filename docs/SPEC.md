@@ -4,12 +4,14 @@
 **Scope:** process and code only. No scientific knowledge is needed to implement it.
 **How to read it:** the numbered sections were written for revision 4. Where one of them disagrees with the section "Revision 5", revision 5 is what the code does. Section 16 lists every change and why.
 
+**Scheduling update (19 December 2026).** Historical reviews now require a manual request by proposal number. This supersedes earlier scheduling rules in this document. See the workflow section for details.
+
 ## Revision 5: three decisions by the maintainer (15 November 2026)
 
 **1. The reviewer runs at submission, and the maintainer may read its verdict before he decides.**
 
 - Before: it ran only after the maintainer's decision, so that the decision was made without seeing it.
-- Now: every run looks for proposals that have no complete result and reviews them, decided or not. A proposal is one that the submission bot opened. An issue typed straight into GitHub by anyone else is never reviewed, whatever it looks like, because only the bot's issues have been through sign-in, the template and the blind review.
+- Automatic runs pick up new, open, undecided proposals from the submission bot. Historical reviews require a manual request by number. An issue typed straight into GitHub by anyone else is never reviewed, whatever it looks like, because only the bot's issues have been through sign-in, the template and the blind review.
 - The record for a proposal is written with no decision in it. When the maintainer decides, a later run adds the decision to the same record and asks no model again. Each record says whether the verdict was posted before the decision.
 - The scoreboard has a section, "Waiting for the maintainer's decision", that lists each undecided proposal with the gate's and the panel's verdict and a link to the full record. This is where the maintainer looks before he reviews.
 - The workflow starts every hour once the schedule is on. A first job with no model key takes a quick look, and the job that asks the models is skipped when there is nothing to do.
@@ -98,14 +100,15 @@ The workflow's own token can read a public repository's issues, events and files
 
 ### The workflow is a reconciler
 
-Every run does the same job: **find every submitted proposal that has no complete result for the current configuration and review them up to the caps, undecided ones first and oldest first within each group; and add the maintainer's decision to any reviewed proposal that has been decided since.** A cap holds back reviews only: recording a decision asks no model, so it is never held back. A missed or failed run is harmless because the next one picks up everything outstanding. The same loop handles retries, cap overflow and outages.
+**Automatic runs review new submissions and retry incomplete first reviews under the same policy.** Both the initial check and the review job skip closed, reopened and already decided proposals and those with a trusted record under another policy. A policy change never creates a backlog of re-reviews. The reviewer still adds later decisions and label changes to current records without asking a model. Review limits do not delay those updates.
 
 ### Triggers
 
 | Trigger | What it does |
 |---|---|
 | `schedule`, every hour at an off-peak minute (`17 * * * *`, configurable) | A quick look for work; if there is any, review, record and rebuild the scoreboard |
-| `workflow_dispatch` | Mode `reconcile`, `fixtures` or `scoreboard`; optional proposal numbers |
+| `repository_dispatch` with `clock_tick` | Same eligibility check as the hourly schedule |
+| `workflow_dispatch` | Choose `reconcile`, `fixtures` or `scoreboard`. Only `reconcile` reviews real proposals. |
 
 An hour keeps a verdict ready soon after a proposal arrives. The quick look holds no key and uses no environment, so an hour with nothing to do asks no model and leaves no deployment record.
 
@@ -115,7 +118,7 @@ There is deliberately **no issue-event trigger**:
 - The home repository receives no events from the source repository in any case.
 - With no event trigger, nothing an outsider does can start a run.
 
-Proposal numbers passed to a manual run can only narrow the set. Every guard below still applies to them.
+For a historical review, select `reconcile` and enter the proposal numbers in `numbers`. This selects just those proposals for one run. Name them again to resume an interrupted historical review. Leaving the field blank follows the automatic rules, even with `override_caps`. The usual source, eligibility and duplicate checks still apply.
 
 A scheduled workflow is switched off by GitHub after 60 days without a push to its repository, and comments do not count as pushes. Starting a new log issue (section 7) is a push, because its number is committed to the settings and the old number moves to `earlier_log_issues`, whose records are still read. The scoreboard shows when it was last built, and a second schedule line rebuilds it once a day even when there was nothing to review, so a stopped schedule is visible within a day.
 
@@ -147,7 +150,7 @@ All three jobs: one shared concurrency group with `cancel-in-progress: false`, a
 The checks run in this order, on the issue's label events:
 
 1. **Administrative closure.** The label `status:closed-triage`, applied by an allowed decider, records the issue as excluded. This label is used *instead of* a decision label, so it must be looked for first.
-2. **No decision label from an allowed decider.** The issue is never touched. That covers bug reports opened from the other issue template.
+2. **Decision history.** A new submission can be reviewed before a decision. A decision by an allowed decider makes further reviews opt-in. Bug reports and other issues outside the proposal intake remain ineligible.
 3. **Self-decided.** Checked before the text is confirmed or parsed, so the maintainer's own proposals are recorded as self-decided and not as unparsed.
 4. **Text confirmation and parsing** (section 4).
 
@@ -532,7 +535,7 @@ Per proposal, before caching:
 
 - The self-consistency calls add about 20%.
 - With the stable part of the input cached, several proposals in one run, or a self-consistency call straight after the first, reuse most of the input.
-- The back catalogue is about a dozen proposals. Each prompt revision that re-runs it repeats those calls.
+- A prompt revision leaves the back catalogue out of the queue. Each historical review requested by number can incur new calls.
 
 ## 12. Build order and acceptance tests
 

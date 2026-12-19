@@ -66,6 +66,15 @@ def by_slot(record, stage):
     return {slot["slot"]: slot for slot in record[stage]["slots"]}
 
 
+def with_queued_proposals(numbers):
+    """New submissions alongside the two already-decided proposals in World."""
+    world = World()
+    for n in numbers:
+        at = f"2026-11-14T00:00:{n:02d}Z"
+        world.add(proposal(n, at, draft=DRAFT), bot_events(at))
+    return world
+
+
 # ---- a plain run -------------------------------------------------------------------------------------------------------
 
 def test_the_kill_switch_stops_everything_before_anything_is_read():
@@ -76,9 +85,9 @@ def test_the_kill_switch_stops_everything_before_anything_is_read():
         assert summary.status == "disabled" and trial.results == [] and trial.asked() == [] and len(trial.fake.requests) == before
 
 
-def test_a_run_reviews_every_decided_proposal_oldest_first_and_records_what_the_spec_lists():
+def test_a_manual_run_reviews_named_decided_proposals_oldest_first_and_records_what_the_spec_lists():
     trial = Trial(answers={"panel-1": [PANEL] * 4, "panel-2": [PANEL] * 4, "panel-3": [PANEL] * 4})
-    summary = trial.review()
+    summary = trial.review(numbers=[10, 2])
     assert summary.reviewed == [2, 10] and summary.excluded == [] and summary.stopped_by is None
     assert trial.fake.writes() == []  # the review job writes nothing, anywhere
     two, ten = trial.results
@@ -100,7 +109,7 @@ def test_a_run_reviews_every_decided_proposal_oldest_first_and_records_what_the_
 
 def test_in_shadow_mode_no_record_ever_carries_an_action_and_nothing_is_written_to_the_source_repository():
     trial = Trial()
-    trial.run()
+    trial.run(numbers=[2, 10])
     assert all(r["actions"] == [] for r in trial.results) and all(r["actions"] == [] for r in trial.logged().values())
     assert len(trial.fake.writes()) == 2 and all(f"/repos/{HOME}/" in url for _, url in trial.fake.writes())
     assert not any(SOURCE in url for method, url in trial.fake.requests if method != "GET" and not url.endswith("/graphql"))
@@ -109,7 +118,7 @@ def test_in_shadow_mode_no_record_ever_carries_an_action_and_nothing_is_written_
 
 def test_a_second_run_for_completed_proposals_makes_no_calls_and_posts_nothing():
     trial = Trial()
-    trial.run()
+    trial.run(numbers=[2, 10])
     trial.forget_asked()
     writes = len(trial.fake.writes())
     summary = trial.run(now="2026-11-20T12:17:00Z")
@@ -187,8 +196,7 @@ def test_named_manual_run_retries_zero_call_too_large_slots_without_rerunning_ga
     trial.settings = READY
     trial.forget_asked()
     auto_summary = trial.review(now="2026-11-20T12:17:00Z")
-    assert 2 not in auto_summary.reviewed
-    assert trial.asked() == ["gate-1", "gate-2", "gate-3", "panel-1", "panel-1", "panel-2", "panel-2", "panel-3", "panel-3"]  # only #10
+    assert auto_summary.reviewed == [] and trial.asked() == []
 
     # A manual run explicitly naming #2 retries ONLY the zero-call too_large panel slots and preserves gate verdicts.
     trial.forget_asked()
@@ -203,88 +211,80 @@ def test_named_manual_run_retries_zero_call_too_large_slots_without_rerunning_ga
 
 
 def test_results_from_a_review_that_fails_part_way_are_still_published():
-    trial = Trial(answers={"panel-1": [PANEL, RuntimeError("an unexpected fault here")]})
+    trial = Trial(world=with_queued_proposals([12, 15]), answers={"panel-1": [PANEL, RuntimeError("an unexpected fault here")]})
     summary = trial.review()  # the fault costs that proposal its turn, not the run: see tests/test_faults.py
-    assert summary.reviewed == [2] and summary.left_for_later == {10: "internal_error:RuntimeError"}
-    assert [r["proposal"] for r in trial.results] == [2, 10] and trial.results[0]["complete"] is True
+    assert summary.reviewed == [12] and summary.left_for_later == {15: "internal_error:RuntimeError"}
+    assert [r["proposal"] for r in trial.results] == [12, 15] and trial.results[0]["complete"] is True
     paid_for = by_slot(trial.results[1], "gate")
-    assert all(slot["status"] == "verdict" and slot["calls"] for slot in paid_for.values())  # the gate answers for 10 were not lost
+    assert all(slot["status"] == "verdict" and slot["calls"] for slot in paid_for.values())  # the gate answers for 15 were not lost
     summary = trial.publish()
-    assert summary.posted == 2 and trial.logged()[10]["complete"] is False
+    assert summary.posted == 2 and trial.logged()[15]["complete"] is False
     trial.forget_asked()
     trial.run(now="2026-11-20T12:17:00Z")
     assert trial.asked() == ["panel-1", "panel-1", "panel-2", "panel-2", "panel-3", "panel-3"]  # only what was missing, and the second opinions
-    assert trial.logged()[10]["complete"] is True
+    assert trial.logged()[15]["complete"] is True
 
 
 # ---- limits ------------------------------------------------------------------------------------------------------------
 
-def ten_at_once():
-    world = World()
-    for n in range(20, 30):
-        at = f"2026-11-15T10:00:{n:02d}Z"
-        world.add(proposal(n, f"2026-11-14T00:00:{n:02d}Z", draft=DRAFT), bot_events(f"2026-11-14T00:00:{n:02d}Z") + [decided("outcome:not-taken-up", at)])
-    return world
-
-
-def test_ten_proposals_decided_within_one_minute_are_all_processed_across_runs():
-    trial = Trial(world=ten_at_once(), settings=with_caps(proposals_per_run=5))
+def test_twelve_new_submissions_within_one_minute_are_all_processed_across_runs():
+    trial = Trial(world=with_queued_proposals(range(20, 32)), settings=with_caps(proposals_per_run=5))
     first = trial.run(now="2026-11-20T06:17:00Z")
-    assert first.reviewed == [2, 10, 20, 21, 22] and first.stopped_by == "per_run_limit"
+    assert first.reviewed == [20, 21, 22, 23, 24] and first.stopped_by == "per_run_limit"
     second = trial.run(now="2026-11-20T12:17:00Z")
     third = trial.run(now="2026-11-20T18:17:00Z")
-    assert second.reviewed == [23, 24, 25, 26, 27] and third.reviewed == [28, 29] and third.stopped_by is None
-    assert sorted(trial.logged()) == [2, 10] + list(range(20, 30)) and all(r["complete"] for r in trial.logged().values())
+    assert second.reviewed == [25, 26, 27, 28, 29] and third.reviewed == [30, 31] and third.stopped_by is None
+    assert sorted(trial.logged()) == list(range(20, 32)) and all(r["complete"] for r in trial.logged().values())
 
 
 def test_the_daily_cap_counts_from_the_log_and_lifts_the_next_day():
-    trial = Trial(world=ten_at_once(), settings=with_caps(proposals_per_run=4, proposals_per_day=6))
-    assert trial.run(now="2026-11-20T06:17:00Z").reviewed == [2, 10, 20, 21]
+    trial = Trial(world=with_queued_proposals(range(20, 32)), settings=with_caps(proposals_per_run=4, proposals_per_day=6))
+    assert trial.run(now="2026-11-20T06:17:00Z").reviewed == [20, 21, 22, 23]
     second = trial.run(now="2026-11-20T12:17:00Z")
-    assert second.reviewed == [22, 23] and second.stopped_by == "daily_cap"
+    assert second.reviewed == [24, 25] and second.stopped_by == "daily_cap"
     assert trial.run(now="2026-11-20T18:17:00Z").reviewed == []
-    assert trial.run(now="2026-11-21T00:17:00Z").reviewed == [24, 25, 26, 27]
+    assert trial.run(now="2026-11-21T00:17:00Z").reviewed == [26, 27, 28, 29]
 
 
 def test_a_monthly_limit_leaves_slots_waiting_without_counting_against_them():
-    trial = Trial(settings=with_caps(monthly_calls=3))  # three calls a provider: #2 uses two each (gate and panel)
+    trial = Trial(world=with_queued_proposals([12, 15]), settings=with_caps(monthly_calls=3))  # #12 uses two calls per provider
     trial.run()
-    two, ten = trial.logged()[2], trial.logged()[10]
-    assert two["complete"] is True
-    assert [(s["status"], s["reason"]) for s in ten["gate"]["slots"]] == [("verdict", None)] * 3
-    assert [(s["status"], s["reason"], s["runs"]) for s in ten["panel"]["slots"]] == [("pending", "monthly_calls", 0)] * 3
+    first, second = trial.logged()[12], trial.logged()[15]
+    assert first["complete"] is True
+    assert [(s["status"], s["reason"]) for s in second["gate"]["slots"]] == [("verdict", None)] * 3
+    assert [(s["status"], s["reason"], s["runs"]) for s in second["panel"]["slots"]] == [("pending", "monthly_calls", 0)] * 3
     trial.forget_asked()
-    assert trial.run(now="2026-11-25T06:17:00Z").reviewed == [10] and trial.asked() == []  # still November: counted from the log
+    assert trial.run(now="2026-11-25T06:17:00Z").reviewed == [15] and trial.asked() == []  # still November: counted from the log
     trial.run(now="2026-12-01T06:17:00Z")
-    # A new month. Proposal 10 is a fifth one, so each panel model is asked twice: its answer and its second opinion.
-    assert len(trial.asked()) == 6 and all(s["status"] == "verdict" and "second" in s for s in trial.logged()[10]["panel"]["slots"])
+    # Proposal 15 gets a second opinion from each panel model when the monthly allowance resets.
+    assert len(trial.asked()) == 6 and all(s["status"] == "verdict" and "second" in s for s in trial.logged()[15]["panel"]["slots"])
 
 
 def test_token_limits_are_counted_too_and_only_an_explicit_override_lifts_a_limit():
     trial = Trial(settings=with_caps(monthly_input_tokens=1000))
-    trial.review()
+    assert trial.review(numbers=[2, 10]).reviewed == [2, 10]
     assert all(s["reason"] == "monthly_input_tokens" for r in trial.results for s in r["panel"]["slots"])
     trial = Trial(settings=with_caps(monthly_output_tokens=2500))
     trial.review(numbers=[2])
     assert [s["reason"] for s in trial.results[0]["panel"]["slots"]] == ["monthly_output_tokens"] * 3
-    trial = Trial(world=ten_at_once(), settings=with_caps(proposals_per_run=1, proposals_per_day=1, monthly_calls=1))
-    assert len(trial.review(override_caps=True).reviewed) == 12 and all(r["complete"] for r in trial.results)
+    trial = Trial(world=with_queued_proposals(range(20, 32)), settings=with_caps(proposals_per_run=1, proposals_per_day=1, monthly_calls=1))
+    assert trial.review(override_caps=True).reviewed == list(range(20, 32)) and all(r["complete"] for r in trial.results)
 
 
 # ---- which proposals -----------------------------------------------------------------------------------------------------
 
-def test_numbers_given_to_a_manual_run_only_narrow_the_set():
+def test_only_a_named_run_includes_the_requested_history_or_maintainers_own_proposal():
     world = World()
     world.add(proposal(12, "2026-11-12T00:00:00Z"), bot_events("2026-11-12T00:00:00Z"))  # not decided
     own = issue(number=13, author=DECIDER, body=issue_text(login=DECIDER, maintainer=True), created_at="2026-11-12T01:00:00Z")
-    world.add(own, [decided("outcome:evidence", "2026-11-12T02:00:00Z")])
+    world.add(own)
     trial = Trial(world=world)
     summary = trial.review(numbers=[10, 12, 999])
     assert summary.reviewed == [12, 10] and [r["proposal"] for r in trial.results] == [12, 10]  # the unknown number is ignored
     assert trial.results[0]["decision"] is None  # 12 is reviewed though it is not decided yet, and before the decided ones
     trial = Trial(world=world)
     scheduled = trial.review()
-    assert scheduled.reviewed == [12, 2, 10] and scheduled.excluded == [13] and trial.results[-1]["exclusion"] == {"reason": "self_decided", "detail": None}
+    assert scheduled.reviewed == [12] and scheduled.excluded == [13] and trial.results[-1]["exclusion"] == {"reason": "self_decided", "detail": None}
     trial.publish()
     named = trial.review(now="2026-11-20T12:17:00Z", numbers=[13])
     assert named.reviewed == [13] and trial.results[0]["self_decided"] is True and "self_decided" in trial.results[0]["text"]["flags"]
@@ -303,13 +303,13 @@ def test_an_exclusion_is_recorded_once_with_no_call():
 
 
 def test_a_proposal_github_cannot_serve_right_now_is_left_for_the_next_run():
-    trial = Trial()
-    trial.fake.fail["/issues/10/comments"] = 503
+    trial = Trial(world=with_queued_proposals([12, 15]))
+    trial.fake.fail["/issues/15/comments"] = 503
     summary = trial.review()
-    assert summary.reviewed == [2] and summary.left_for_later == {10: "github_unreadable"}
+    assert summary.reviewed == [12] and summary.left_for_later == {15: "github_unreadable"}
     trial.publish()
     trial.fake.fail.clear()
-    assert trial.review(now="2026-11-20T12:17:00Z").reviewed == [10]
+    assert trial.review(now="2026-11-20T12:17:00Z").reviewed == [15]
 
 
 # ---- the log -------------------------------------------------------------------------------------------------------------
@@ -358,7 +358,7 @@ def test_nothing_a_model_writes_can_alter_the_posted_comment():
 
 def test_the_comment_shows_no_text_written_by_a_contributor():
     trial = Trial()
-    trial.run()
+    assert trial.run(numbers=[2, 10]).reviewed == [2, 10]
     for comment in trial.home.comments(LOG):
         visible = comment["body"].rsplit("\n", 1)[0]
         for hidden in ("Proposal 10", "Proposal 2 ", "Signal X", "some-one", "ExampleModel", "OtherModel", "A Person", "Claim of proposal"):
@@ -401,7 +401,7 @@ def test_a_record_rebuilt_by_the_publish_job_keeps_only_values_of_the_expected_k
 
 def test_nothing_the_script_produces_mentions_money():
     trial = Trial()
-    trial.run()
+    assert trial.run(numbers=[2, 10]).reviewed == [2, 10]
     produced = json.dumps(trial.results) + "\n".join(c["body"] for c in trial.home.comments(LOG))
     assert not re.search(r"[$€£¥₹]|\b(USD|AUD|EUR|GBP|dollars?|cents?|price|budget)\b|\bcosts?\b", produced, re.IGNORECASE)
 
@@ -411,11 +411,11 @@ def test_nothing_the_script_produces_mentions_money():
 def test_a_run_stops_if_an_issue_template_could_apply_a_decision_label():
     safe = Trial()
     safe.fake.add_commit("ccc3", "2026-11-12T00:00:00Z", {".github/ISSUE_TEMPLATE/iip.yml": "name: IIP\nlabels: [\"submission\", \"status:queued\"]\n", ".github/ISSUE_TEMPLATE/config.yml": "blank_issues_enabled: false\n"})
-    assert safe.review().reviewed == [2, 10]
+    assert safe.review(numbers=[2, 10]).reviewed == [2, 10]
     for label in ("outcome:evidence", "decision:needs-work", "status:closed-triage"):
         trial = Trial()
         trial.fake.add_commit("ccc3", "2026-11-12T00:00:00Z", {".github/ISSUE_TEMPLATE/iip.yml": f"name: IIP\nlabels: [\"submission\", \"{label}\"]\n"})
-        summary = trial.review()
+        summary = trial.review(numbers=[2, 10])
         assert summary.status == "unsafe_issue_template" and trial.results == [] and trial.asked() == []
         assert trial.fake.count(f"/repos/{SOURCE}/issues") == 0  # no issue in the source repository was read at all
 
@@ -471,7 +471,7 @@ def test_a_record_block_written_by_a_model_can_neither_replace_nor_erase_the_rea
     body = trial.home.comments(LOG)[0]["body"]
     assert body.count("<!--") == 1 and body.count("-->") == 1  # as displayed, only the real block is a comment
     trial.forget_asked()
-    again = trial.run(now="2026-11-20T12:17:00Z")
+    again = trial.run(now="2026-11-20T12:17:00Z", numbers=[2, 10])
     assert again.reviewed == [10] and "panel-1" in trial.asked() and len([s for s in trial.asked() if s == "gate-1"]) == 1  # 2 is done; 10 was not planted
     # A block that is not the last line is never read, whoever wrote the comment.
     assert records.parse(block + "\nmore text") is None and records.parse("text " + block) is None

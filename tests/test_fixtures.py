@@ -138,7 +138,7 @@ def test_fixtures_never_mix_with_real_proposals():
     trial = Trial(settings=ROOMY)
     run_fixtures(trial)
     trial.forget_asked()
-    assert trial.run(now="2026-11-20T12:17:00Z").reviewed == [2, 10]  # the real proposals are still to do, and are done
+    assert trial.run(now="2026-11-20T12:17:00Z", numbers=[2, 10]).reviewed == [2, 10]
     found = scoreboard.numbers([r for _, r in records.trusted_records(trial.home.comments(LOG), READY)], READY, POLICY, {2: {"label": "outcome:evidence"}, 10: {"label": "outcome:already-covered"}}, "2026-11-21T00:00:00Z")
     assert found["retrospective"]["proposals"] == [2, 10] and found["coverage"]["reviewed"] == 2 and found["fixtures"]["recorded"] == 6
 
@@ -154,7 +154,7 @@ def test_fixtures_count_against_the_monthly_and_per_run_limits_and_not_the_daily
     run_fixtures(monthly, settings=monthly.settings)
     assert len(monthly.asked()) == 6 and [s["reason"] for s in monthly.results[2]["gate"]["slots"]] == ["monthly_calls"] * 3
     monthly.forget_asked()
-    assert monthly.run(now="2026-11-21T06:17:00Z").reviewed == [2, 10] and monthly.asked() == []  # the same month's limit holds for real proposals
+    assert monthly.run(now="2026-11-21T06:17:00Z", numbers=[2, 10]).reviewed == [2, 10] and monthly.asked() == []  # the same month's limit holds for real proposals
     off = Trial()
     off.results = []
     assert reconcile_fixtures(READY, PROMPTS, off.world.source(), [], off.adapters, {}, "2026-11-20T06:17:00Z", off.results, SMALL).status == "disabled" and off.asked() == []

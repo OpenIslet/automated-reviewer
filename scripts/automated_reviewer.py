@@ -10,7 +10,7 @@ Inputs from the workflow arrive as environment variables, never on a command lin
 
     GITHUB_TOKEN                 the workflow's own token
     AUTOMATED_REVIEWER_ENABLED   the kill switch: no job reads, asks or writes anything unless this is "true"
-    REVIEWER_NUMBERS             for a manual run: proposal numbers, which can only narrow the set
+    REVIEWER_NUMBERS             explicit manual selection, required for historical reviews
     REVIEWER_OVERRIDE_CAPS       for a manual run: "true" lifts the limits (never the kill switch)
     REVIEWER_MODE                "fixtures" runs the made-up test submissions; anything else reviews real proposals
 

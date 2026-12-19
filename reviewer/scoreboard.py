@@ -771,7 +771,8 @@ def render(found: dict, settings, full: bool = True) -> str:
         "",
         "## Coverage",
         "",
-        f"- Decided proposals today: {coverage['decided_now']}. With a record: {coverage['with_a_record']}. No record yet: {_list(coverage['no_record_yet'])}.",
+        f"- Decided proposals today: {coverage['decided_now']}. With a record: {coverage['with_a_record']}. Without a record under this policy: {_list(coverage['no_record_yet'])}.",
+        "- Historical reviews are opt-in. A policy change leaves earlier proposals out of the automatic queue.",
         f"- Reviewed: {coverage['reviewed']}, of which complete: {coverage['complete']}.",
     ]
     for cause, found_numbers in coverage["without_every_verdict"].items():

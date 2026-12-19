@@ -2,13 +2,13 @@
 
 OpenIslet is an open project that keeps a public blueprint for a cure for type 1 diabetes. Anyone can send it an improvement proposal, and the project's maintainer decides what happens to each one.
 
-This repository holds an automated reviewer for those proposals. **Today it runs in shadow mode: it reviews every proposal and decides nothing.**
+This repository holds an automated reviewer for those proposals. **It reviews new submissions automatically in shadow mode. The maintainer makes every decision.**
 
 ## Read the reviews
 
 Everything the reviewer says is public.
 
-- **[Review log](https://github.com/OpenIslet/automated-reviewer/issues/1).** One entry for each proposal: what each model answered, how sure it was, its reasons in its own words, and the maintainer's decision beside them.
+- **[Review log](https://github.com/OpenIslet/automated-reviewer/issues/1).** Each record shows the proposal and policy version, what the models answered and the maintainer's decision when available.
 - **[Scoreboard](https://github.com/OpenIslet/automated-reviewer/issues/2).** How often the reviewer and the maintainer reached the same outcome.
 
 ## The plan
@@ -93,6 +93,12 @@ Soon after a proposal is submitted, the reviewer:
 5. keeps a scoreboard of how often the two were the same.
 
 The maintainer can read the reviewer's verdict before he decides. The scoreboard says so, and counts the decisions he made with a verdict already posted apart from the ones he made before any verdict was. The plan is to move to blind review later, where the reviewer's verdict is not seen until after the decision.
+
+## Historical reviews are opt-in
+
+Automatic runs pick up new, open submissions and retry unfinished first reviews. Changing the review policy leaves earlier proposals out of the queue. A later decision can still be added to a current record without asking the models again.
+
+To request a historical review, open [Automated reviewer](https://github.com/OpenIslet/automated-reviewer/actions/workflows/automated-reviewer.yml), choose **Run workflow** on `main`, select **reconcile** and enter the proposal numbers, for example `59,60`. Only those proposals are considered for that run. Leave the field blank for normal automatic behaviour. Completed answers under the current policy are kept. If a historical review is interrupted, name it again to finish it.
 
 ## The maintainer's own proposals
 
